@@ -1,0 +1,21 @@
+{
+  "items": 100,
+  "sha256": "C54300BC527E636175AB3A03DEC95012AD22A8E3885D83A186E6256B832FF1CC",
+  "cycles": 0,
+  "windows": "Microsoft Windows NT 10.0.26300.0",
+  "settle": 60,
+  "dpi": [
+    120,
+    120,
+    120
+  ],
+  "pid": 32928,
+  "run": "baseline-20261217-204736-73306d",
+  "count": 60,
+  "modes": [
+    1,
+    1,
+    1
+  ],
+  "cores": 16
+}

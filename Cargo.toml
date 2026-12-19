@@ -1,0 +1,61 @@
+[package]
+name = "deskcaddy"
+version = "0.1.0"
+edition = "2024"
+# 按任务显式启用集成测试目标。
+autotests = false
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# 生成程序快捷方式时使用独占临时目录，操作结束后自动清理。
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+windows-core = "0.62.2"
+windows-numerics = "0.3"
+
+[dependencies.windows]
+version = "0.62.2"
+features = [
+    "Graphics_DirectX", "UI_ViewManagement",
+    "Foundation", "System", "UI", "UI_Composition", "UI_Composition_Desktop", "Graphics_Effects",
+    "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem",
+    "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm",
+    "Win32_Devices_Display", "Win32_System_WinRT_Composition", "Win32_System_WinRT",
+    "Win32_System_WinRT_Graphics_Direct2D", "Win32_System_Com", "Win32_System_Variant",
+    "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Memory",
+    "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_DataExchange",
+    "Win32_System_SystemServices",
+    "Win32_System_Time",
+    "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi",
+    "Win32_UI_Controls", "Win32_UI_Controls_Dialogs"
+]
+
+# 任务 01 仅启用隔离路径测试；其余测试目标随对应任务逐个加入。
+[[test]]
+name = "session"
+path = "tests/session.rs"
+
+# 任务 06 启用配置保存用例；p06 用例与 tests/transfer.rs 里的逐字一致。
+[[test]]
+name = "store"
+path = "tests/store.rs"
+
+[[test]]
+name = "transfer"
+path = "tests/transfer.rs"
+
+# 发布前跨模块验收，显式注册以便全量回归覆盖。
+[[test]]
+name = "acceptance"
+path = "tests/acceptance.rs"
+
+[profile.release]
+strip = true
+codegen-units = 1
+lto = "thin"

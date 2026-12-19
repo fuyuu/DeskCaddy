@@ -1,0 +1,23 @@
+{
+  "modes": [
+    1,
+    1,
+    1
+  ],
+  "boxes": 3,
+  "fixture": "empty",
+  "sha256": "C54300BC527E636175AB3A03DEC95012AD22A8E3885D83A186E6256B832FF1CC",
+  "cores": 16,
+  "dpi": [
+    120,
+    120,
+    120
+  ],
+  "run": "empty-20261217-205115-c4d781",
+  "cycles": 0,
+  "windows": "Microsoft Windows NT 10.0.26300.0",
+  "count": 60,
+  "pid": 6724,
+  "settle": 60,
+  "items": 0
+}

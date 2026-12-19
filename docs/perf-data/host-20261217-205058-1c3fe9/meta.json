@@ -1,0 +1,15 @@
+{
+  "fixture": "host",
+  "pid": 28680,
+  "dpi": [],
+  "run": "host-20261217-205058-1c3fe9",
+  "settle": 60,
+  "cores": 16,
+  "boxes": 0,
+  "items": 0,
+  "modes": [],
+  "sha256": "C54300BC527E636175AB3A03DEC95012AD22A8E3885D83A186E6256B832FF1CC",
+  "cycles": 0,
+  "windows": "Microsoft Windows NT 10.0.26300.0",
+  "count": 60
+}

@@ -1,0 +1,110 @@
+#pragma code_page(65001)
+101 ICON "assets/DeskCaddy.ico"
+
+// 原生控件保留键盘导航，左侧列表与右侧全局设置独立。
+102 DIALOGEX 0, 0, 480, 252
+STYLE 0x820A08C0
+FONT 10, "Microsoft YaHei UI"
+BEGIN
+    CONTROL "DeskCaddy", 101, "Static", 0x0000000D, 12, 1, 316, 26
+    CONTROL "我的收纳盒", 104, "Static", 0x0000000D, 12, 34, 84, 14
+    CONTROL "", 103, "ListBox", 0x00210151, 7, 49, 98, 139
+    CONTROL "显示全部", 115, "Button", 0x0001000B, 135, 420, 70, 16
+    CONTROL "找回备份", 117, "Button", 0x0001000B, 212, 420, 68, 16
+    CONTROL "快捷键", 118, "Button", 0x0001000B, 374, 6, 49, 15
+    CONTROL "最小化", 140, "Button", 0x0001000B, 431, 6, 18, 15
+    CONTROL "关闭", 141, "Button", 0x0001000B, 450, 6, 20, 15
+    CONTROL "清透雅致", 121, "Button", 0x0001000B, 319, 68, 42, 16
+    CONTROL "暗黑曜石", 120, "Button", 0x0001000B, 364, 68, 42, 16
+    CONTROL "全透水晶", 122, "Button", 0x0001000B, 409, 68, 46, 16
+    CONTROL "背景不透明度", 130, "msctls_trackbar32", 0x00010010, 182, 87, 246, 13
+    CONTROL "圆角半径", 131, "msctls_trackbar32", 0x00010010, 193, 310, 235, 14
+    CONTROL "图标大小", 132, "msctls_trackbar32", 0x00010010, 386, 85, 74, 14
+    CONTROL "盒子边框不透明度", 133, "msctls_trackbar32", 0x00010010, 182, 101, 246, 13
+    CONTROL "图标背景框不透明度", 134, "msctls_trackbar32", 0x00010010, 192, 115, 236, 13
+    CONTROL "背景磨砂", 135, "Button", 0x0001000B, 431, 345, 26, 16
+    CONTROL "桌面常驻", 116, "Button", 0x0001000B, 376, 379, 80, 17
+    CONTROL "重命名", 111, "Button", 0x0001000B, 134, 399, 74, 17
+    CONTROL "切换形状", 112, "Button", 0x0001000B, 215, 399, 74, 17
+    CONTROL "折叠 / 展开", 113, "Button", 0x0001000B, 296, 399, 74, 17
+    CONTROL "恢复尺寸", 114, "Button", 0x0001000B, 377, 399, 74, 17
+    CONTROL "", 16, "Edit", 0x00010080, 366, 171, 87, 11
+    CONTROL "", 19, "Edit", 0x00010080, 139, 475, 311, 11
+    CONTROL "常驻时双击桌面空白处隐藏或显示收纳盒", 22, "Button", 0x00010003, 133, 519, 310, 12
+    CONTROL "登录启动", 23, "Button", 0x00010003, 133, 534, 310, 12
+    CONTROL "保存设置", 151, "Button", 0x0001000B, 380, 565, 76, 18
+    CONTROL "撤销修改", 152, "Button", 0x0001000B, 301, 565, 73, 18
+    CONTROL "搜索", 185, "Button", 0x0001000B, 336, 6, 34, 15
+    CONTROL "", 186, "Edit", 0x00010080, 140, 80, 309, 13
+    CONTROL "", 187, "ListBox", 0x00210101, 134, 103, 319, 89
+    CONTROL "打开", 188, "Button", 0x0001000B, 385, 201, 69, 18
+    CONTROL "热键唤出时打开搜索", 189, "Button", 0x00010003, 134, 547, 290, 11
+    CONTROL "新建", 173, "Button", 0x0001000B, 8, 197, 96, 18
+    CONTROL "归档", 170, "Button", 0x0001000B, 6, 223, 32, 17
+    CONTROL "设置", 171, "Button", 0x0001000B, 40, 223, 32, 17
+    CONTROL "关于", 172, "Button", 0x0001000B, 74, 223, 32, 17
+    CONTROL "编辑页跟随透明度", 136, "Button", 0x0001000B, 431, 131, 26, 14
+    CONTROL "恢复默认", 137, "Button", 0x0001000B, 407, 146, 50, 13
+    CONTROL "记录", 160, "Button", 0x0001000B, 418, 227, 36, 15
+    CONTROL "恢复", 163, "Button", 0x0001000B, 378, 227, 36, 15
+    CONTROL "记录", 161, "Button", 0x0001000B, 418, 246, 36, 15
+    CONTROL "恢复", 164, "Button", 0x0001000B, 378, 246, 36, 15
+    CONTROL "记录", 162, "Button", 0x0001000B, 418, 265, 36, 15
+    CONTROL "恢复", 165, "Button", 0x0001000B, 378, 265, 36, 15
+    CONTROL "归档此盒", 175, "Button", 0x0001000B, 376, 420, 75, 16
+    CONTROL "", 179, "ListBox", 0x00210151, 134, 86, 318, 124
+    CONTROL "恢复收纳盒", 177, "Button", 0x0001000B, 370, 216, 82, 18
+    CONTROL "从备份找回", 178, "Button", 0x0001000B, 134, 216, 82, 18
+    CONTROL "新建映射盒", 174, "Button", 0x0001000B, 365, 148, 89, 19
+    CONTROL "新建普通盒", 176, "Button", 0x0001000B, 365, 89, 89, 19
+    CONTROL "新建快捷方式盒", 110, "Button", 0x0001000B, 356, 207, 98, 19
+    CONTROL "发送邮件", 180, "Button", 0x0001000B, 385, 251, 70, 12
+    CONTROL "在浏览器中打开", 181, "Button", 0x0001000B, 363, 293, 91, 17
+    CONTROL "前往赞助页面", 182, "Button", 0x0001000B, 375, 193, 80, 17
+    CONTROL "访问网站", 183, "Button", 0x0001000B, 385, 262, 70, 12
+    CONTROL "发送邮件", 214, "Button", 0x0001000B, 385, 343, 70, 12
+    CONTROL "访问网站", 215, "Button", 0x0001000B, 385, 354, 70, 12
+    CONTROL "在浏览器中打开", 216, "Button", 0x0001000B, 363, 385, 91, 17
+    CONTROL "保存设置", 184, "Button", 0x0001000B, 285, 170, 58, 16
+    CONTROL "", 190, "ListBox", 0x00010151, 131, 122, 318, 86
+    CONTROL "拖入文件到当前收纳盒", 191, "Button", 0x0001000B, 124, 217, 342, 26
+    CONTROL "超大", 192, "Button", 0x0001000B, 318, 68, 36, 14
+    CONTROL "大", 193, "Button", 0x0001000B, 355, 68, 36, 14
+    CONTROL "中", 194, "Button", 0x0001000B, 392, 68, 36, 14
+    CONTROL "小", 195, "Button", 0x0001000B, 429, 68, 36, 14
+    CONTROL "自适应", 196, "Button", 0x0001000B, 160, 85, 36, 13
+    CONTROL "固定格数", 197, "Button", 0x0001000B, 197, 85, 40, 13
+    CONTROL "现代图标", 198, "Button", 0x0001000B, 234, 68, 44, 14
+    CONTROL "排序 · 自由", 199, "Button", 0x0001000B, 406, 43, 61, 15
+    CONTROL "重命名", 200, "Button", 0x0001000B, 240, 43, 20, 15
+    CONTROL "更多", 201, "Button", 0x0001000B, 261, 43, 20, 15
+    CONTROL "−", 202, "Button", 0x0001000B, 246, 85, 16, 14
+    CONTROL "+", 203, "Button", 0x0001000B, 295, 85, 16, 14
+    CONTROL "−", 204, "Button", 0x0001000B, 319, 85, 16, 14
+    CONTROL "+", 205, "Button", 0x0001000B, 368, 85, 16, 14
+    CONTROL "直角", 210, "Button", 0x0001000B, 216, 309, 59, 16
+    CONTROL "微圆", 211, "Button", 0x0001000B, 276, 309, 59, 16
+    CONTROL "偏圆", 212, "Button", 0x0001000B, 336, 309, 59, 16
+    CONTROL "大圆角", 213, "Button", 0x0001000B, 396, 309, 59, 16
+END
+
+// 无标题浮层均由控制面板拥有，失去焦点后收起。
+104 DIALOGEX 0,0,94,100
+STYLE 0x820008C0
+FONT 10, "Microsoft YaHei UI"
+BEGIN
+    CONTROL "显示桌面收纳盒", 220, "Button", 0x0001000B, 4, 4, 86, 15
+    CONTROL "锁定桌面位置", 221, "Button", 0x0001000B, 4, 19, 86, 15
+    CONTROL "召回屏幕中心", 222, "Button", 0x0001000B, 4, 34, 86, 15
+    CONTROL "隐藏名称", 223, "Button", 0x0001000B, 4, 49, 86, 15
+    CONTROL "显示文件名", 224, "Button", 0x0001000B, 4, 64, 86, 15
+    CONTROL "删除收纳盒", 225, "Button", 0x0001000B, 4, 82, 86, 15
+
+END
+105 DIALOGEX 0,0,145,29
+STYLE 0x820008C0
+FONT 10, "Microsoft YaHei UI"
+BEGIN
+    CONTROL "", 226, "Edit", 0x00010080, 10, 9, 87, 12
+    CONTROL "确认", 227, "Button", 0x0001000B, 106, 7, 33, 15
+END

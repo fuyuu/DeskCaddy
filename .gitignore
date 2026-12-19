@@ -1,0 +1,9 @@
+/target
+/scratch/
+/dist/
+
+# 本机工作记录及试用数据
+/.workbuddy-ai/
+/PreviewData/
+/Sandbox/
+/试用数据/

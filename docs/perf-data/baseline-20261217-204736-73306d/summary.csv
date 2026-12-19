@@ -1,0 +1,4 @@
+"phase","state","count","mode","private_mean","private_peak","working_mean","working_peak","cpu_pct","handles","gdi","user","verdict"
+"before","hidden","60","1/1/1","69775360","69775360","82931985.07","82980864","0","499","41","11","degraded"
+"before","folded","60","1/1/1","69267456","69267456","48177902.93","50360320","0","508","41","12","degraded"
+"before","expanded","60","1/1/1","69842602.67","69943296","51994419.2","52211712","0","508","41","13","degraded"

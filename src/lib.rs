@@ -1,0 +1,13 @@
+//! DeskCaddy 库入口。
+//! 按任务逐步接入：隔离路径、状态模型、窗口宿主与 UI 合成层。
+
+pub mod backup;
+mod vault;
+pub mod links;
+pub mod model;
+pub mod restore;
+pub mod session;
+pub mod store;
+pub mod transfer;
+pub mod ui;
+pub mod win;
