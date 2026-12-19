@@ -663,10 +663,11 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
                     && (0..r.right).contains(&pt.x)
                     && (0..r.bottom).contains(&pt.y)
                 {
+                    // 安全：当前对话框的消息结果按目标平台的 LONG_PTR 宽度写入。
                     SetWindowLongPtrW(
                         h,
                         WINDOW_LONG_PTR_INDEX(DWLP_MSGRESULT as i32),
-                        HTCAPTION as isize,
+                        HTCAPTION as _,
                     );
                     return 1;
                 }
@@ -702,10 +703,11 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
                 let info = &*(l.0 as *const ctl::NMCUSTOMDRAW);
                 if info.dwDrawStage == ctl::CDDS_PREPAINT {
                     paint::slider(info);
+                    // 安全：当前对话框的消息结果按目标平台的 LONG_PTR 宽度写入。
                     SetWindowLongPtrW(
                         h,
                         WINDOW_LONG_PTR_INDEX(DWLP_MSGRESULT as i32),
-                        ctl::CDRF_SKIPDEFAULT as isize,
+                        ctl::CDRF_SKIPDEFAULT as _,
                     );
                     return 1;
                 }

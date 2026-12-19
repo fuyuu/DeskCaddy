@@ -87,22 +87,17 @@ impl Tray {
     pub fn rebuild(&mut self) -> Result<()> {
         // 同一窗口同一 ID 重复添加会失败，所以先移除旧图标。
         self.remove();
-        let mut data = NOTIFYICONDATAW {
+        let data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
             uID: TRAY_ID,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: WM_TRAY,
+            szTip: tray_text("DeskCaddy"),
             // 托盘优先使用小尺寸资源，避免高分屏重复缩放。
             hIcon: app_icon(true),
             ..Default::default()
         };
-        // 提示文字必须是以零结尾的宽字符串，且留出结尾的零位。
-        let tip: Vec<u16> = "DeskCaddy".encode_utf16().collect();
-        let room = data.szTip.len() - 1;
-        for (slot, unit) in data.szTip.iter_mut().zip(tip.iter()).take(room) {
-            *slot = *unit;
-        }
         // SAFETY: data 在栈上完整有效，结构体大小与 cbSize 一致。
         unsafe { Shell_NotifyIconW(NIM_ADD, &data) }
             .ok()
@@ -120,16 +115,14 @@ impl Tray {
         if text.is_empty() || !self.added {
             return;
         }
-        let mut data = NOTIFYICONDATAW {
+        let data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
             uID: TRAY_ID,
             uFlags: NIF_INFO,
+            szInfo: tray_text(text),
             ..Default::default()
         };
-        for (slot, unit) in data.szInfo.iter_mut().take(255).zip(text.encode_utf16()) {
-            *slot = unit;
-        }
         // 安全：通知结构体在调用期间有效，文本缓冲区保留末尾空字符。
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
@@ -235,4 +228,24 @@ pub(super) fn app_icon(small: bool) -> windows::Win32::UI::WindowsAndMessaging::
             .or_else(|_| LoadIconW(None, IDI_APPLICATION))
             .unwrap_or_default()
     }
+}
+
+/// x86 的托盘结构体按单字节对齐。在独立数组中编码后整体赋值，避免借用未对齐的字段。
+fn tray_text<const N: usize>(text: &str) -> [u16; N] {
+    let mut buffer = [0; N];
+    let mut used = 0;
+    for ch in text.chars() {
+        // 保留终止符，截断长通知时不拆开代理对。
+        if used + ch.len_utf16() >= N {
+            break;
+        }
+        used += ch.encode_utf16(&mut buffer[used..]).len();
+    }
+    buffer
+}
+
+#[test]
+fn tray_text_keeps_terminator_and_whole_characters() {
+    assert_eq!(tray_text::<3>("A😀"), [65, 0, 0]);
+    assert_eq!(tray_text::<4>("A😀B"), [65, 0xd83d, 0xde00, 0]);
 }

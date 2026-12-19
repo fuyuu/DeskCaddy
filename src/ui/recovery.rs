@@ -287,7 +287,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
     unsafe {
         match msg {
             WM_INITDIALOG => {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, l.0);
+                // Win32 的绑定接收 i32，Win64 接收 isize，都与当前进程指针等宽。
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, l.0 as _);
                 let list = &*(l.0 as *const List);
                 if list.init(hwnd).is_err() {
                     let _ = EndDialog(hwnd, -1);

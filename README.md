@@ -1,8 +1,32 @@
-# DeskCaddy 0.1.0 · Windows 11 x64 试用版
+# DeskCaddy
+
+把常用软件、项目文件和文件夹放进桌面收纳盒。按 **Ctrl + Alt + Space** 临时唤出，在当前窗口上方搜索并打开项目，结束后恢复原来的桌面布局。
+
+**[下载 Windows x64 试用版](https://github.com/fuyuu/DeskCaddy/releases/download/v0.1.0-trial.2/DeskCaddy-0.1.0-windows-x64-trial.2.zip)** · [下载 Windows x86（32 位）试用版](https://github.com/fuyuu/DeskCaddy/releases/download/v0.1.0-trial.2/DeskCaddy-0.1.0-windows-x86-trial.2.zip) · [发布说明与 SHA-256](https://github.com/fuyuu/DeskCaddy/releases/tag/v0.1.0-trial.2)
+
+在 Windows 11 x64 上建议选 **x64**。x86 包是 32 位程序，已在 64 位 Windows 上试运行，尚未在 32 位操作系统上验证。两个包均未签名。
+
+![DeskCaddy 映射收纳盒，按文件名和原路径浏览工作资料](docs/screenshots/files.png)
+
+## 第一次试用
+
+1. 下载对应的 ZIP，完整解压到可写目录。先双击 **严格隔离.cmd**，用 `Sandbox\Samples` 中的样例体验收纳。
+2. 想保留文件原位置时，选 **映射收纳盒**。普通收纳盒经确认后会实际移动文件。
+3. 准备好使用真实桌面时，从托盘退出测试实例，再双击 **日常使用.cmd**。隔离模式下打开项目也会实际启动关联程序。
+
+| 新建收纳盒 | 深色主题与快捷键 |
+| --- | --- |
+| [![普通、映射和快捷方式三种收纳方式](docs/screenshots/create.png)](docs/screenshots/create.png) | [![深色主题下的透明度、快捷键和布局设置](docs/screenshots/settings.png)](docs/screenshots/settings.png) |
+
+## 内存占用
+
+作者在自己的电脑上观察到，DeskCaddy 运行时内存占用约 **36 MB**，此次观察低于 **40 MB**。实际占用会随收纳数量、图标缓存和显示效果变化。该读数未记录采样口径，不能作为所有环境的上限。
+
+[历史压力测试](docs/perf.md)在三个盒子、100 个项目、1,000 次开合后测得各组私有内存均值约 69.56–70.15 MB。测试时磨砂已降级，两次测量条件不同。更多验证范围见[验收记录](docs/acceptance.md)。
+
+## 升级
 
 从旧版本切换时，先在托盘退出旧版，再启动新版。正式模式沿用同一账户的收纳数据，无需重新拖入。若已设置登录自启，换目录前先在旧版取消自启，再按需在新目录重新开启。
-
-把软件快捷方式分盒收纳，在其他窗口上方临时唤出，启动后恢复原来的布局。**建议先在隔离模式试用。** 此包未签名，内存目标未通过，旧版验收范围见 [验收记录](docs/acceptance.md)。
 
 ## 试用指南
 
@@ -45,7 +69,7 @@
 
 只想试用时，解压后双击 **预览控制面板.cmd**。从自动打开的样例目录拖动文本文件、文件夹或快捷方式到蓝色虚线框。面板在包内的 PreviewData 目录保存试用设置，再次双击可继续试用。预览结束后从托盘退出。
 
-## 第一次运行
+## 命令行试用
 
 1. 将整个压缩包解压到固定的可写目录。核对下载页提供的压缩包 SHA-256。包内的 `SHA256SUMS.txt` 还可用于检查各文件的完整性。
 2. 在解压目录打开 PowerShell，运行下列命令。请为每次独立试用选一个新的空目录。
@@ -82,6 +106,13 @@
 ```powershell
 cargo build --release --locked
 .\target\release\deskcaddy.exe --panel --sandbox (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
+```
+
+构建 x86 时需要 Visual Studio 的 x86 MSVC 工具和 Windows SDK 的 x86 库。
+
+```powershell
+rustup target add i686-pc-windows-msvc
+cargo build --release --locked --target i686-pc-windows-msvc
 ```
 
 上文的启动脚本和预置样例随 Windows 试用压缩包提供。
@@ -123,4 +154,4 @@ cargo build --release --locked
 
 ## 试用限制
 
-此前普通透明模式下，1000 次开合后各组私有内存均值约 69.56–70.15 MB，高于 60 MB 目标。Win+D、真实桌面手势、登录自启、磨砂实效和自动排列两种模式下的鼠标落点尚未完成实机验收。未在全新 Windows 安装环境验证依赖。
+Win+D、真实桌面手势、登录自启、磨砂实效和自动排列两种模式下的鼠标落点尚未完成实机验收。未在全新 Windows 安装环境验证依赖。
