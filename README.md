@@ -2,9 +2,15 @@
 
 把常用软件、项目文件和文件夹放进桌面收纳盒。按 **Ctrl + Alt + Space** 临时唤出，在当前窗口上方搜索并打开项目，结束后恢复原来的桌面布局。
 
+**DeskCaddy 开发者**　[mommo](https://github.com/fuyuu)　·　**源作者**　[Thewitchcat](https://github.com/witchscottishfoldcat)（[WitchDrawer](https://github.com/witchscottishfoldcat/WitchDrawer)）
+
+![桌面收纳盒样式示例，半透明圆角背景中分两行排列应用图标](docs/screenshots/desktop-box.png)
+
 **[下载 Windows x64 试用版](https://github.com/fuyuu/DeskCaddy/releases/download/v0.1.0-trial.2/DeskCaddy-0.1.0-windows-x64-trial.2.zip)** · [下载 Windows x86（32 位）试用版](https://github.com/fuyuu/DeskCaddy/releases/download/v0.1.0-trial.2/DeskCaddy-0.1.0-windows-x86-trial.2.zip) · [发布说明与 SHA-256](https://github.com/fuyuu/DeskCaddy/releases/tag/v0.1.0-trial.2)
 
 在 Windows 11 x64 上建议选 **x64**。x86 包是 32 位程序，已在 64 位 Windows 上试运行，尚未在 32 位操作系统上验证。两个包均未签名。
+
+## 控制面板
 
 ![DeskCaddy 映射收纳盒，按文件名和原路径浏览工作资料](docs/screenshots/files.png)
 
@@ -155,3 +161,15 @@ cargo build --release --locked --target i686-pc-windows-msvc
 ## 试用限制
 
 Win+D、真实桌面手势、登录自启、磨砂实效和自动排列两种模式下的鼠标落点尚未完成实机验收。未在全新 Windows 安装环境验证依赖。
+
+## 源作者与原项目
+
+感谢 **Thewitchcat** 创作 [WitchDrawer](https://github.com/witchscottishfoldcat/WitchDrawer)。DeskCaddy 的桌面收纳盒和控制面板设计参考了该项目。
+
+| 原项目信息 | WitchDrawer |
+| --- | --- |
+| 源作者 | [Thewitchcat](https://github.com/witchscottishfoldcat) |
+| 邮箱 | [witchscottishfoldcat@gmail.com](mailto:witchscottishfoldcat@gmail.com) |
+| 网站 | [www.witchcat.cn](https://www.witchcat.cn) |
+| 原项目协议 | [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) |
+| 原项目仓库 | [witchscottishfoldcat/WitchDrawer](https://github.com/witchscottishfoldcat/WitchDrawer) |
