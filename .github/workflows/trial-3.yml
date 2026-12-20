@@ -14,7 +14,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup target add i686-pc-windows-msvc
-      - run: cargo test --locked --no-fail-fast
+      # 串行运行原生窗口和 Shell 测试，记录异常退出前的具体用例。
+      - run: cargo test --locked --no-fail-fast -- --test-threads=1 --nocapture
       - run: cargo build --release --locked
       - run: cargo build --release --locked --target i686-pc-windows-msvc
       - run: python tools/package.py
