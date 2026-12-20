@@ -26,7 +26,7 @@ fn entries(base: &Base) -> HashMap<&str, (&str, usize, &Item)> {
         .collect()
 }
 
-fn same_files(a: &Base, b: &Base) -> bool {
+pub(super) fn same_files(a: &Base, b: &Base) -> bool {
     let a = entries(a);
     let b = entries(b);
     a.len() == b.len()
@@ -37,7 +37,7 @@ fn same_files(a: &Base, b: &Base) -> bool {
 }
 
 /// 先释放变化行的唯一排序位置，跨盒更新完成后才删空盒。事务失败时临时序号一并回滚。
-fn apply(tx: &Transaction<'_>, p: &Paths, old: &Base, next: &Base) -> Result<()> {
+pub(super) fn apply(tx: &Transaction<'_>, p: &Paths, old: &Base, next: &Base) -> Result<()> {
     let before = entries(old);
     let after = entries(next);
     let offset =
@@ -90,10 +90,13 @@ fn apply(tx: &Transaction<'_>, p: &Paths, old: &Base, next: &Base) -> Result<()>
     }
     // 只移动图标时完全跳过设置语句；布局内容独立保存，仅存在标记归属设置。
     if old.appearance != next.appearance
+        || old.scenes != next.scenes
         || old.hotkey != next.hotkey
         || old.backup != next.backup
         || old.resident != next.resident
         || old.search_on_summon != next.search_on_summon
+        || old.magnets != next.magnets
+        || old.layout_locked != next.layout_locked
         || old.desktop_gesture != next.desktop_gesture
         || old
             .layouts
@@ -122,6 +125,7 @@ impl Database {
                 "文件索引已变化，拒绝旧快照覆盖，请重新加载"
             );
             if old != *next {
+                super::history::record(tx, &old, next)?;
                 apply(tx, &paths, &old, next)?;
             }
             extra(tx)?;

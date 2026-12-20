@@ -79,7 +79,7 @@ pub(crate) fn save_with_records(
     Ok(())
 }
 
-fn remember(p: &Paths, b: &Base) {
+pub(crate) fn remember(p: &Paths, b: &Base) {
     *p.committed.lock().unwrap_or_else(|e| e.into_inner()) = Some(b.clone());
 }
 

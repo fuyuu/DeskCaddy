@@ -64,7 +64,7 @@ pub fn view(base: &Base, id: &str) -> Option<BoxView> {
         },
         count: state.items.len(),
         collapsed: state.layout.collapsed,
-        locked: state.layout.locked,
+        locked: base.layout_locked || state.layout.locked,
         circular: state.layout.circular,
         // 空盒要提示可以拖入快捷方式。
         empty_hint: state.items.is_empty(),

@@ -21,6 +21,12 @@ pub(super) fn save(tx: &Transaction<'_>, base: &Base) -> Result<()> {
             .with_context(|| format!("保存设置 {key} 失败"))?;
         Ok(())
     };
+    put("magnets", serde_json::to_string(&base.magnets)?.into(), 0)?;
+    put(
+        "desktop_scenes",
+        serde_json::to_string(&base.scenes)?.into(),
+        0,
+    )?;
     put("hotkey", base.hotkey.clone().into(), 0)?;
     if let Some(path) = &base.backup {
         put(
@@ -36,6 +42,7 @@ pub(super) fn save(tx: &Transaction<'_>, base: &Base) -> Result<()> {
     }
     for (key, flag) in [
         ("resident", base.resident),
+        ("layout_locked", base.layout_locked),
         ("desktop_gesture", base.desktop_gesture),
         ("search_on_summon", base.search_on_summon),
         ("follow", a.follow),
@@ -84,9 +91,34 @@ pub(super) fn load(tx: &Transaction<'_>) -> Result<Base> {
         }
     };
     let mut base = Base {
+        // 旧配置没有组合键，已有键损坏时报告错误，避免覆盖原数据。
+        magnets: if tx
+            .prepare("SELECT 1 FROM settings WHERE key='magnets'")?
+            .exists([])?
+        {
+            serde_json::from_str(&get::<String>(tx, "magnets", 0)?).context("组合配置损坏")?
+        } else {
+            Default::default()
+        },
+        // 旧库没有场景扩展，禁止用当前显示设置冒充历史值。
+        scenes: if tx
+            .prepare("SELECT 1 FROM settings WHERE key='desktop_scenes'")?
+            .exists([])?
+        {
+            serde_json::from_str(&get::<String>(tx, "desktop_scenes", 0)?)
+                .context("场景配置损坏")?
+        } else {
+            Default::default()
+        },
         boxes: Vec::new(),
         layouts: Default::default(),
         resident: flag("resident")?,
+        // 旧数据库没有此键时保持可移动，已有键仍严格校验类型和值。
+        layout_locked: tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM settings WHERE key='layout_locked')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? && flag("layout_locked")?,
         desktop_gesture: flag("desktop_gesture")?,
         search_on_summon: flag("search_on_summon")?,
         hotkey: get(tx, "hotkey", 0)?,

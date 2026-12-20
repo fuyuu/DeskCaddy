@@ -4,6 +4,7 @@ mod batch_tests;
 mod boxes;
 mod connection;
 pub(crate) mod delta;
+pub(crate) mod history;
 #[cfg(test)]
 mod import_tests;
 pub(crate) mod items;

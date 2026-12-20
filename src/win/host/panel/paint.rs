@@ -29,7 +29,10 @@ struct Palette {
 }
 /// 颜色采用常见的 RGB 顺序，只有传给 GDI 时才转换。
 fn palette() -> Palette {
-    match MODE.get() {
+    theme_palette(MODE.get())
+}
+fn theme_palette(theme: Theme) -> Palette {
+    match theme {
         Theme::Dark => Palette {
             bg: 0x14171f,
             card: 0x20242f,
@@ -314,7 +317,11 @@ impl Canvas {
                 self.dc,
                 &mut wide,
                 &mut r,
-                align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+                if align.contains(DT_WORDBREAK) {
+                    align | DT_NOPREFIX | DT_END_ELLIPSIS
+                } else {
+                    align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS
+                },
             );
             SelectObject(self.dc, old);
             let _ = DeleteObject(font.into());
@@ -368,15 +375,40 @@ pub(super) fn widget(
     dst: Option<HDC>,
     reading: super::widgets::Reading,
 ) -> anyhow::Result<()> {
-    use super::widgets::Reading;
     let mut r = RECT::default();
     // 安全：仅查询当前线程拥有的组件客户区。
     unsafe {
         GetClientRect(h, &mut r)?;
     }
+    draw_widget(h, dst, reading, r, None)
+}
+
+/// 卡片和桌面共用绘制路径，卡片额外合成预览底色。
+fn draw_widget(
+    h: HWND,
+    dst: Option<HDC>,
+    reading: super::widgets::Reading,
+    r: RECT,
+    backdrop: Option<u32>,
+) -> anyhow::Result<()> {
+    use super::widgets::Reading;
+    let style = super::widgets::style(match &reading {
+        Reading::Clock(_) => 0,
+        Reading::Meter(_) => 1,
+        Reading::Note(_) => 2,
+        Reading::Todo(_) => 3,
+        Reading::Calendar(_) => 4,
+        Reading::Pomodoro(_) => 5,
+        Reading::Weather(_) => 6,
+        Reading::Network(_) => 7,
+        Reading::Battery(_) => 8,
+        Reading::Disk(_) => 9,
+        Reading::Clipboard(_) => 10,
+        Reading::Countdown(_) => 11,
+    });
     let (w, hgt) = (r.right, r.bottom);
-    let dark = MODE.get() == Theme::Dark;
-    let p = palette();
+    let dark = style.theme() == Theme::Dark;
+    let p = theme_palette(style.theme());
     let blue = if dark { 0x64b4ff } else { 0x0075df };
     let green = if dark { 0x43db8c } else { 0x21bd61 };
     let bg = if dark { 0x1c222b } else { 0xeef3f8 };
@@ -422,6 +454,292 @@ pub(super) fn widget(
             );
         };
         match reading {
+            // 桌面仅显示记录状态，历史正文只在用户主动打开管理窗口时显示。
+            Reading::Clipboard([title,status,hint]) | Reading::Countdown([title,status,hint]) => {
+                c.text(area(16,6,304,44), &title,19,600,p.ink,DT_CENTER,false);
+                c.text(area(12,45,308,111), &status,28,600,blue,DT_CENTER,false);
+                c.text(area(8,114,312,154), &hint,15,400,p.muted,DT_CENTER,false);
+            }
+            Reading::Disk([title, free, read, write]) => {
+                // 同一张卡片仅展示一个盘，避免把不同卷的容量与速度混合。
+                c.text(area(8, 6, 312, 38), &title, 18, 600, p.ink, DT_CENTER, false);
+                c.text(area(8, 38, 312, 98), &free, 27, 600, blue, DT_CENTER, false);
+                for (left, label, rate) in [(0, "读取", read), (160, "写入", write)] {
+                    c.text(area(left, 98, left + 160, 122), label, 15, 400, p.muted, DT_CENTER, false);
+                    c.text(area(left, 122, left + 160, 157), &rate, 19, 600, p.ink, DT_CENTER, false);
+                }
+            }
+            Reading::Battery([level, status]) => {
+                // 插件预览和桌面窗口共用相同的逻辑坐标与主题色。
+                c.text(area(12, 8, 308, 42), "电池监控", 19, 600, p.ink, DT_CENTER, false);
+                c.text(area(12, 42, 308, 110), &level, 44, 600, blue, DT_CENTER, false);
+                c.text(area(12, 110, 308, 152), &status, 21, 500, p.ink, DT_CENTER, false);
+            }
+            Reading::Network([down, up]) => {
+                // 桌面和插件中心按同一逻辑宽度缩放上下行读数。
+                c.text(
+                    area(12, 8, 308, 42),
+                    "网速监控",
+                    19,
+                    600,
+                    p.ink,
+                    DT_CENTER,
+                    false,
+                );
+                for (y, label, value) in [(44, "↓ 下载", down), (100, "↑ 上传", up)] {
+                    c.text(
+                        area(12, y, 106, y + 52),
+                        label,
+                        19,
+                        600,
+                        p.ink,
+                        DT_CENTER,
+                        false,
+                    );
+                    c.text(
+                        area(106, y, 308, y + 52),
+                        &value,
+                        26,
+                        600,
+                        blue,
+                        DT_CENTER,
+                        false,
+                    );
+                }
+            }
+            Reading::Weather(lines) => {
+                // 预览、桌面与命中区域共用 320 单位宽度。
+                for (j, (y, b, size)) in [
+                    (4, 38, 18),
+                    (38, 86, 28),
+                    (86, 113, 16),
+                    (113, 139, 16),
+                    (139, 164, 14),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    c.text(
+                        area(6, y, 314, b),
+                        &lines[j],
+                        size,
+                        600,
+                        if j == 1 { blue } else { p.ink },
+                        DT_CENTER,
+                        false,
+                    );
+                }
+                for (x, label) in [(20, "切换城市"), (168, "联网刷新")] {
+                    let rect = area(x, 166, x + 132, 210);
+                    c.block(rect, p.card, p.line, 12);
+                    c.text(rect, label, 16, 600, p.ink, DT_CENTER, false);
+                }
+            }
+            Reading::Pomodoro(v) => {
+                // 预览和桌面共用同一套逻辑坐标，按钮随窗口缩放。
+                let accent = if v.rest { green } else { blue };
+                c.text(
+                    area(12, 6, 308, 42),
+                    "番茄钟",
+                    18,
+                    600,
+                    p.ink,
+                    DT_CENTER,
+                    false,
+                );
+                c.text(
+                    area(12, 44, 308, 119),
+                    &v.time,
+                    54,
+                    600,
+                    accent,
+                    DT_CENTER,
+                    false,
+                );
+                c.text(
+                    area(12, 119, 308, 154),
+                    v.status,
+                    16,
+                    500,
+                    p.ink,
+                    DT_CENTER,
+                    false,
+                );
+                for (x, label) in [(20, v.action), (168, "重置")] {
+                    let rect = area(x, 166, x + 132, 210);
+                    c.block(rect, p.card, p.line, 12);
+                    c.text(rect, label, 16, 600, p.ink, DT_CENTER, false);
+                }
+            }
+            Reading::Calendar(v) => {
+                // 月历固定六行，翻月时标题与底部操作区保持原位。
+                c.text(
+                    area(14, 4, 306, 40),
+                    &v.title,
+                    19,
+                    600,
+                    p.ink,
+                    DT_CENTER,
+                    false,
+                );
+                for (i, label) in ["一", "二", "三", "四", "五", "六", "日"]
+                    .iter()
+                    .enumerate()
+                {
+                    let x = 6 + i as i32 * 44;
+                    c.text(
+                        area(x, 40, x + 44, 64),
+                        label,
+                        14,
+                        500,
+                        if i >= 5 { blue } else { p.muted },
+                        DT_CENTER,
+                        false,
+                    );
+                }
+                for (i, (day, label, festival)) in v.days.iter().enumerate() {
+                    let n = i as i32 + v.start;
+                    let x = 6 + n % 7 * 44;
+                    let y = 65 + n / 7 * 39;
+                    let today = *day == v.today;
+                    if today {
+                        c.block(area(x + 1, y, x + 43, y + 39), p.active, p.active, 8);
+                    }
+                    c.text(
+                        area(x, y, x + 44, y + 21),
+                        &day.to_string(),
+                        16,
+                        600,
+                        if today { p.accent } else { p.ink },
+                        DT_CENTER,
+                        false,
+                    );
+                    c.text(
+                        area(x, y + 19, x + 44, y + 38),
+                        label,
+                        if label.chars().count() > 3 { 10 } else { 12 },
+                        500,
+                        if *festival { blue } else { p.muted },
+                        DT_CENTER,
+                        false,
+                    );
+                }
+                c.block(area(14, 301, 306, 302), p.line, p.line, 0);
+                for (i, label) in ["上个月", "回今天", "下个月"].iter().enumerate() {
+                    let x = i as i32 * 320 / 3;
+                    c.text(
+                        area(x, 302, x + 106, 342),
+                        label,
+                        14,
+                        600,
+                        blue,
+                        DT_CENTER,
+                        false,
+                    );
+                }
+            }
+            Reading::Todo(v) => {
+                c.text(
+                    area(20, 8, 300, 42),
+                    &v.heading,
+                    17,
+                    600,
+                    p.ink,
+                    DT_LEFT,
+                    false,
+                );
+                c.block(area(20, 44, 300, 45), p.line, p.line, 0);
+                if v.rows.is_empty() {
+                    c.text(
+                        area(20, 74, 300, 144),
+                        "点击下方「新增」添加待办",
+                        16,
+                        400,
+                        p.muted,
+                        DT_CENTER,
+                        false,
+                    );
+                }
+                for (index, (done, title, label, urgent)) in v.rows.iter().enumerate() {
+                    let y = 45 + index as i32 * 35;
+                    c.text(
+                        area(16, y, 50, y + 35),
+                        if *done { "☑" } else { "☐" },
+                        23,
+                        500,
+                        if *done { green } else { blue },
+                        DT_CENTER,
+                        false,
+                    );
+                    c.text(
+                        area(53, y, 202, y + 35),
+                        title,
+                        16,
+                        500,
+                        if *done { p.muted } else { p.ink },
+                        DT_LEFT,
+                        false,
+                    );
+                    c.text(
+                        area(203, y, 300, y + 35),
+                        label,
+                        14,
+                        500,
+                        if *urgent {
+                            if dark { 0xffac80 } else { 0xb43c10 }
+                        } else {
+                            p.muted
+                        },
+                        DT_RIGHT,
+                        false,
+                    );
+                }
+                c.block(area(20, 184, 300, 185), p.line, p.line, 0);
+                c.text(
+                    area(20, 185, 135, 224),
+                    "＋ 新增",
+                    16,
+                    600,
+                    blue,
+                    DT_LEFT,
+                    false,
+                );
+                c.text(
+                    area(135, 185, 300, 224),
+                    &format!("‹     {}     ›", v.pages),
+                    16,
+                    500,
+                    p.ink,
+                    DT_CENTER,
+                    false,
+                );
+            }
+            Reading::Note(text) => {
+                c.text(
+                    area(20, 10, 300, 41),
+                    "桌面便签",
+                    17,
+                    600,
+                    p.ink,
+                    DT_LEFT,
+                    false,
+                );
+                c.block(area(20, 44, 300, 45), p.line, p.line, 0);
+                let (body, color) = if text.is_empty() {
+                    ("点击这里，写点什么…", p.muted)
+                } else {
+                    (text.as_str(), p.ink)
+                };
+                c.text(
+                    area(20, 56, 300, 210),
+                    body,
+                    16,
+                    400,
+                    color,
+                    DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL,
+                    false,
+                );
+            }
             Reading::Clock(t) => {
                 let weekday = [
                     "星期日",
@@ -530,15 +848,13 @@ pub(super) fn widget(
             }
         }
         let pixels = buffer.pixels();
-        let alpha = if dst.is_some() {
+        let alpha = if dst.is_some() && backdrop.is_none() {
             255
-        } else if dark {
-            190
         } else {
-            158
+            style.alpha(dark)
         };
         let base = premultiply(bg, alpha);
-        let radius = c.px(18);
+        let radius = c.px(style.radius());
         for (i, pixel) in pixels.iter_mut().enumerate() {
             let (x, y) = (i as i32 % w, i as i32 / w);
             let dx = radius - x.min(w - 1 - x);
@@ -562,6 +878,11 @@ pub(super) fn widget(
         }
         for (x, y, value, color) in rings {
             progress_ring(pixels, w, scale, x, y, value, color);
+        }
+        if let Some(bg) = backdrop {
+            for pixel in pixels {
+                *pixel = (*pixel & 0xffffff) + (premultiply(bg, 255 - (*pixel >> 24)) & 0xffffff);
+            }
         }
     })
 }
@@ -779,62 +1100,52 @@ pub(super) fn background(h: HWND, w: WPARAM) {
                         false,
                     );
                 }
-                for (i, title, desc, meta, glyph) in [
-                    (
-                        0,
-                        "桌面时钟",
-                        "显示本地时间、星期和今天的进度。",
-                        "每秒刷新    ·    使用系统时间",
-                        "\u{e917}",
-                    ),
-                    (
-                        1,
-                        "性能监控",
-                        "显示 CPU、内存占用和最近 60 秒的变化。",
-                        "每 2 秒刷新    ·    只读系统指标",
-                        "\u{e9d9}",
-                    ),
+                for (i, title, desc) in [
+                    (0, "桌面时钟", "本地时间、日期与今日进度 · 每秒刷新"),
+                    (1, "性能监控", "CPU 与内存近 60 秒趋势 · 预览为示例数据"),
+                    (2, "桌面便签", "点击正文编辑 · 自动保存到本机"),
+                    (3, "待办清单", "点击方框完成 · 点击事项编辑日期"),
+                    (10, "剪贴板", "默认关闭记录 · 仅本机内存 · 停用清空"),
+                    (11, "倒计时", "考试、生日、纪念日 · 点击编辑目标日期"),
+                    (9, "磁盘监控", "本地固定盘轮播 · 剩余容量与读写速度 · 示例"),
+                    (8, "电池监控", "本机电量与充电状态 · 示例"),
+                    (7, "网速监控", "本机接口上传与下载速度 · 示例"),
+                    (6, "天气", "手动选城 · 仅联网刷新时发送城市坐标 · 示例"),
+                    (5, "番茄钟", "专注 25 分钟 · 休息 5 分钟 · 到时提醒"),
+                    (4, "桌面日历", "本地月历 · 农历与节日 · 底部切换月份"),
                 ] {
-                    let Some(y) = widgets::row(i) else {
-                        continue;
-                    };
-                    card(y, y + 59);
-                    if widgets::enabled(i) {
-                        let badge = rect(242, y + 10, 279, y + 22);
-                        c.block(badge, p.active, p.active, 8);
-                        c.text(badge, "已启用", 11, 600, p.accent, DT_CENTER, false);
-                    }
-                    let tile = rect(134, y + 14, 170, y + 45);
-                    let (fill, ink) = if i == 0 {
-                        (p.active, p.accent)
-                    } else if MODE.get() == Theme::Dark {
-                        (0x163e39, 0x61d9b3)
-                    } else {
-                        (0xdaf5ec, 0x087960)
-                    };
-                    c.block(tile, fill, fill, 13);
-                    if i == 0 {
-                        // 用同心圆和两根指针绘制时钟，避免系统图标字体缺字。
-                        let x = (tile.left + tile.right) / 2;
-                        let y = (tile.top + tile.bottom) / 2;
-                        let radius = c.px(13);
-                        let pen = CreatePen(PS_SOLID, c.px(2), rgb(ink));
-                        if !pen.is_invalid() {
-                            let old = SelectObject(dc, pen.into());
-                            let brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-                            let _ = Ellipse(dc, x - radius, y - radius, x + radius, y + radius);
-                            let _ = MoveToEx(dc, x, y - c.px(8), None);
-                            let _ = LineTo(dc, x, y);
-                            let _ = LineTo(dc, x + c.px(6), y + c.px(3));
-                            SelectObject(dc, brush);
-                            SelectObject(dc, old);
-                            let _ = DeleteObject(pen.into());
-                        }
-                    } else {
-                        c.text(tile, glyph, 28, 400, ink, DT_CENTER, true);
+                    let Some(y) = widgets::row(i) else { continue };
+                    card(y, y + 69);
+                    let tile = rect(130, y + 4, 206, y + 65);
+                    let (w, t) = widgets::style(i).dimensions(i);
+                    let scale = ((tile.right - tile.left) as f32 / 400.)
+                        .min((tile.bottom - tile.top) as f32 / if i == 4 { 430. } else { 285. });
+                    let width = (w as f32 * scale).round() as i32;
+                    let height = (t as f32 * scale).round() as i32;
+                    // 安全：仅在面板绘制期间临时平移 DC，返回前恢复裁剪及原点。
+                    let saved = SaveDC(dc);
+                    if saved != 0 {
+                        let _ = OffsetViewportOrgEx(
+                            dc,
+                            (tile.left + tile.right - width) / 2,
+                            (tile.top + tile.bottom - height) / 2,
+                            None,
+                        );
+                        let _ = draw_widget(
+                            h,
+                            Some(dc),
+                            widgets::preview(i),
+                            RECT {
+                                right: width,
+                                bottom: height,
+                                ..Default::default()
+                            },
+                            Some(0x899cb2),
+                        );
+                        let _ = RestoreDC(dc, saved);
                     }
                     c.text(
-                        rect(182, y + 8, 378, y + 24),
+                        rect(212, y + 7, 275, y + 23),
                         title,
                         17,
                         700,
@@ -842,8 +1153,13 @@ pub(super) fn background(h: HWND, w: WPARAM) {
                         DT_LEFT,
                         false,
                     );
+                    if widgets::enabled(i) {
+                        let badge = rect(278, y + 9, 315, y + 21);
+                        c.block(badge, p.active, p.active, 8);
+                        c.text(badge, "已启用", 11, 600, p.accent, DT_CENTER, false);
+                    }
                     c.text(
-                        rect(182, y + 24, 392, y + 37),
+                        rect(212, y + 24, 395, y + 38),
                         desc,
                         13,
                         400,
@@ -851,20 +1167,11 @@ pub(super) fn background(h: HWND, w: WPARAM) {
                         DT_LEFT,
                         false,
                     );
-                    c.text(
-                        rect(182, y + 39, 392, y + 51),
-                        meta,
-                        11,
-                        400,
-                        p.muted,
-                        DT_LEFT,
-                        false,
-                    );
                 }
                 if !mine || count > 0 {
                     hint(
-                        224,
-                        "拖动时靠近收纳盒或其他插件的中线或边缘，即可自动对齐。",
+                        80 + 76 * (if mine { count } else { widgets::TOTAL }) as i32,
+                        "点击设置切换选项，预览与桌面同步更新。",
                     );
                 }
             }
@@ -1236,7 +1543,7 @@ pub(super) fn background(h: HWND, w: WPARAM) {
                 );
                 card(201, 287);
                 heading(205, "布局预设");
-                hint(216, "保存当前的位置和尺寸，随时切换布局");
+                hint(216, "Ctrl+Alt+1/2/3 切换位置、尺寸、透明度和显隐");
                 for (i, value) in super::SLOTS.get().iter().enumerate() {
                     let y = 227 + 19 * i as i32;
                     c.block(rect(130, y, 459, y + 15), sidebar(&p), p.line, 8);
@@ -1758,7 +2065,17 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
             | 188
             | 206..=208
             | 214..=216
-            | 230..=236 => {
+            | 230..=236
+            | 238
+            | 239
+            | 260
+            | 265
+            | 270
+            | 275 | 280 | 285 | 290 | 295
+            | 240..=259
+            | 261..=264
+            | 266..=269
+            | 271..=274 | 276..=279 | 281..=284 | 286..=289 | 291..=294 => {
                 // 底部导航遵循当前页的选中状态，布局行保持浅色底。
                 let nav = (170..=172).contains(&id) || id == 230;
                 let plugin_tab = matches!(id, 234 | 235);
@@ -1775,9 +2092,13 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
                     _ => caption.as_str(),
                 };
                 let solid = (matches!(id, 174 | 176 | 177 | 181 | 182 | 188 | 207 | 216 | 236)
-                    || (matches!(id, 231 | 232) && !super::widgets::enabled((id - 231) as usize)))
+                    || (matches!(id, 231 | 232 | 238 | 239 | 260 | 265 | 270 | 275 | 280 | 285 | 290 | 295)
+                        && !super::widgets::enabled(super::widgets::index(id as i32))))
                     && !disabled;
-                let secondary = matches!(id, 206 | 231 | 232 | 233 | 208) && !solid;
+                let secondary = matches!(
+                    id,
+                    206 | 231 | 232 | 238 | 239 | 260 | 265 | 270 | 275 | 280 | 285 | 290 | 295 | 233 | 208 | 240..=259 | 261..=264 | 266..=269 | 271..=274 | 276..=279 | 281..=284 | 286..=289 | 291..=294
+                ) && !solid;
                 let fill = if solid {
                     p.button
                 } else if on || hot {

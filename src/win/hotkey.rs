@@ -11,6 +11,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 pub(crate) enum Action {
     Toggle,
     Cancel,
+    Scene(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,6 +88,7 @@ fn register(hwnd: HWND, id: i32, combo: Combo) -> Result<Binding> {
 pub(crate) struct Hotkeys {
     hwnd: HWND,
     next_id: i32,
+    scenes: [Option<Binding>; 3],
     toggle: Option<Binding>,
     cancel: Option<Binding>,
     register: fn(HWND, i32, Combo) -> Result<Binding>,
@@ -99,6 +101,7 @@ impl Hotkeys {
         Self {
             hwnd,
             next_id: 1,
+            scenes: Default::default(),
             toggle: None,
             cancel: None,
             register,
@@ -126,6 +129,16 @@ impl Hotkeys {
         Ok(())
     }
 
+    /// 单档冲突不影响其他场景和先注册的主唤出键。
+    pub fn bind_scene(&mut self, slot: usize) -> Result<()> {
+        let text = format!("Ctrl+Alt+{}", slot + 1);
+        self.scenes[slot] = Some(
+            self.bind(parse(&text)?)
+                .with_context(|| format!("{text} 不可用，请从布局预设切换"))?,
+        );
+        Ok(())
+    }
+
     /// Esc 冲突不影响主热键及托盘收回入口。
     pub fn escape(&mut self, active: bool) -> Result<()> {
         if !active {
@@ -146,18 +159,23 @@ impl Hotkeys {
         } else if self.cancel.as_ref().is_some_and(|key| key.id == id) {
             Some(Action::Cancel)
         } else {
-            None
+            self.scenes
+                .iter()
+                .position(|v| v.as_ref().is_some_and(|k| k.id == id))
+                .map(Action::Scene)
         }
     }
 
     /// 显式销毁控制窗时提前注销，避免之后对失效的窗口句柄操作。
     pub fn clear(&mut self) {
         self.cancel = None;
+        self.scenes = Default::default();
         self.toggle = None;
     }
 
     pub fn id(&self, action: Action) -> Option<i32> {
         match action {
+            Action::Scene(i) => self.scenes.get(i)?.as_ref(),
             Action::Toggle => self.toggle.as_ref(),
             Action::Cancel => self.cancel.as_ref(),
         }
@@ -245,6 +263,21 @@ mod tests {
         drop(other);
         keys.escape(true)?;
         drop(keys);
+        assert!(REGISTERED.with(|cell| cell.borrow().is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_scene_conflict() -> Result<()> {
+        let mut keys = Hotkeys::new(HWND::default());
+        keys.replace("Ctrl+Alt+2", || Ok(()))?;
+        keys.bind_scene(0)?;
+        assert!(keys.bind_scene(1).is_err());
+        keys.bind_scene(2)?;
+        for action in [Action::Toggle, Action::Scene(0), Action::Scene(2)] {
+            assert_eq!(keys.action(keys.id(action).unwrap()), Some(action));
+        }
+        keys.clear();
         assert!(REGISTERED.with(|cell| cell.borrow().is_empty()));
         Ok(())
     }

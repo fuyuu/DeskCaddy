@@ -7,6 +7,48 @@ use crate::{
 use anyhow::Result;
 
 #[test]
+fn global_layout_lock_compatibility() -> Result<()> {
+    let (_root, paths) = sample()?;
+    let mut base = Base::default();
+    let id = base.boxes[0].id.clone();
+    let mut db = Database::open(&paths)?;
+    db.initialize()?;
+    db.save_base(&base)?;
+    // 旧版 SQLite 与 JSON 都没有全局锁键，升级后应仍可移动。
+    db.transaction(|tx| {
+        tx.execute("DELETE FROM settings WHERE key='layout_locked'", [])?;
+        Ok(())
+    })?;
+    assert_eq!(db.load_base()?, base);
+    let mut json = serde_json::to_value(&base)?;
+    json.as_object_mut().unwrap().remove("layout_locked");
+    assert_eq!(serde_json::from_value::<Base>(json)?, base);
+    base.layout_locked = true;
+    db.save_base(&base)?;
+    db.close()?;
+    let mut db = Database::open(&paths)?;
+    assert_eq!(db.load_base()?, base);
+    // 全局锁涵盖常驻与临时移动，允许折叠，不影响单盒锁的生命周期。
+    let mut session = Session::new();
+    assert!(session.move_box(&mut base, &id, 20, 30).is_err());
+    session.summon(&base);
+    assert!(
+        session
+            .move_box_to(&mut base, &id, "other", 20, 30)
+            .is_err()
+    );
+    session.toggle_collapsed(&mut base, &id)?;
+    session.set_locked(&mut base, &id, true)?;
+    base.layout_locked = false;
+    assert!(session.move_box(&mut base, &id, 20, 30).is_err());
+    session.dismiss();
+    assert!(base.boxes[0].layout.locked);
+    session.set_locked(&mut base, &id, false)?;
+    session.move_box(&mut base, &id, 20, 30)?;
+    Ok(())
+}
+
+#[test]
 fn db03_invalid_input_preserves_state() -> Result<()> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     let (_root, paths) = sample()?;
@@ -178,5 +220,31 @@ fn db03_corrupt_rows_are_errors() -> Result<()> {
         let error = format!("{:#}", db.load_base().unwrap_err());
         assert!(error.contains(diagnosis), "{sql}: {error}");
     }
+    Ok(())
+}
+
+#[test]
+fn magnetic_restart() -> Result<()> {
+    let (_root, paths) = sample()?;
+    let mut db = Database::open(&paths)?;
+    db.initialize()?;
+    let mut json = serde_json::to_value(Base::default())?;
+    let magnets = serde_json::json!({
+        "groups": [["Clock","Meter"]],
+        "positions": [["primary", 42, 80], ["primary", 370, 80]]
+    });
+    json["magnets"] = magnets.clone();
+    db.save_base(&serde_json::from_value(json)?)?;
+    db.close()?;
+    let mut db = Database::open(&paths)?;
+    assert_eq!(serde_json::to_value(db.load_base()?)?["magnets"], magnets);
+    // 从旧版组合加入便签后，第三个位置和稳定身份也能跨重启保留。
+    let mut base = db.load_base()?;
+    base.magnets
+        .join(crate::model::Member::Clock, crate::model::Member::Note);
+    base.magnets.positions[2] = Some(("primary".into(), 700, 80));
+    db.save_base(&base)?;
+    db.close()?;
+    assert_eq!(Database::open(&paths)?.load_base()?.magnets, base.magnets);
     Ok(())
 }

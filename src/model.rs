@@ -364,12 +364,196 @@ impl BoxState {
     }
 }
 
+/// 持久化稳定身份，绝不保存窗口句柄。插件使用独立枚举避免与盒 ID 冲突。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Member {
+    Box(String),
+    Clock,
+    Meter,
+    Note,
+    Todo,
+    Calendar,
+    Pomodoro,
+    Weather,
+    Network,
+    Battery,
+    Disk,
+    Clipboard,
+    Countdown,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Magnets {
+    pub groups: Vec<Vec<Member>>,
+    /// 时钟、性能监控、便签、待办、日历、番茄钟、天气、网速监控、电池监控、磁盘监控、剪贴板、倒计时按屏幕标识及工作区相对 DIP 保存，盒子沿用原布局。
+    #[serde(deserialize_with = "widget_slots", serialize_with = "save_positions")]
+    pub positions: [Option<(String, i32, i32)>; 12],
+}
+
+impl Magnets {
+    pub fn group(&self, member: &Member) -> Option<&Vec<Member>> {
+        self.groups.iter().find(|group| group.contains(member))
+    }
+
+    /// 合并已有组合，保留组内排列顺序，每个成员只能属于一个组合。
+    pub fn join(&mut self, a: Member, b: Member) {
+        if a == b || self.group(&a).is_some_and(|g| g.contains(&b)) {
+            return;
+        }
+        let mut take = |m| {
+            self.groups
+                .iter()
+                .position(|g| g.contains(&m))
+                .map(|i| self.groups.remove(i))
+                .unwrap_or_else(|| vec![m])
+        };
+        let mut group = take(a);
+        group.extend(take(b));
+        self.groups.push(group);
+    }
+
+    /// 删除盒子或单独退出时，剩余成员不足两个自动解散。
+    pub fn detach(&mut self, member: &Member) {
+        self.groups.retain_mut(|group| {
+            group.retain(|m| m != member);
+            group.len() > 1
+        });
+    }
+}
+
+/// 场景只补充原有布局没有记录的显示属性，按稳定 ID 匹配盒子。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DesktopScene {
+    pub opacity: [u8; 3],
+    pub resident: bool,
+    pub hidden: BTreeMap<String, bool>,
+    #[serde(deserialize_with = "widget_slots", serialize_with = "save_positions")]
+    pub positions: [Option<(String, i32, i32)>; 12],
+    #[serde(deserialize_with = "widget_slots")]
+    pub widgets: [WidgetScene; 12],
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub struct WidgetScene {
+    pub enabled: bool,
+    pub size: usize,
+    pub opacity: usize,
+}
+
+/// 按最后一个独立位置保持旧版 JSON 长度，避免无关布局变化。
+fn save_positions<S: serde::Serializer>(
+    slots: &[Option<(String, i32, i32)>; 12],
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    slots[..if slots[11].is_some() {
+        12
+    } else if slots[10].is_some() {
+        11
+    } else if slots[9].is_some() {
+        10
+    } else if slots[8].is_some() {
+        9
+    } else if slots[7].is_some() {
+        8
+    } else if slots[6].is_some() {
+        7
+    } else if slots[5].is_some() {
+        6
+    } else if slots[4].is_some() {
+        5
+    } else if slots[3].is_some() {
+        4
+    } else if slots[2].is_some() {
+        3
+    } else {
+        2
+    }]
+        .serialize(s)
+}
+
+/// 旧版场景和磁吸布局补上默认停用的插件。
+fn widget_slots<'de, D, T>(d: D) -> std::result::Result<[T; 12], D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    let mut slots = Vec::<T>::deserialize(d)?;
+    if matches!(slots.len(), 2..=11) {
+        slots.resize_with(12, T::default);
+    }
+    slots
+        .try_into()
+        .map_err(|_| serde::de::Error::custom("组件数量无效"))
+}
+
+// 九槽旧布局补入空磁盘槽，原电池位置与新盘位可独立保存。
+#[test]
+fn disk_legacy_positions() {
+    let mut layout: Magnets = serde_json::from_str(
+        r#"{"groups":[],"positions":[null,null,null,null,null,null,null,null,["screen",1,2]]}"#,
+    )
+    .unwrap();
+    assert_eq!(layout.positions[8], Some(("screen".into(), 1, 2)));
+    assert!(layout.positions[9].is_none());
+    layout.positions[9] = Some(("screen".into(), 3, 4));
+    let saved = serde_json::to_string(&layout).unwrap();
+    assert_eq!(serde_json::from_str::<Magnets>(&saved).unwrap(), layout);
+}
+
+// 八槽旧布局不改变网速位置，设置电池位置后再保存第九槽。
+#[test]
+fn battery_legacy_positions() {
+    let mut layout: Magnets = serde_json::from_str(
+        r#"{"groups":[],"positions":[null,null,null,null,null,null,null,["screen",1,2]]}"#,
+    )
+    .unwrap();
+    assert_eq!(layout.positions[7], Some(("screen".into(), 1, 2)));
+    assert!(layout.positions[8].is_none());
+    layout.positions[8] = Some(("screen".into(), 3, 4));
+    let saved = serde_json::to_string(&layout).unwrap();
+    assert_eq!(serde_json::from_str::<Magnets>(&saved).unwrap(), layout);
+}
+
+// 七槽旧布局保留天气位置，新增网速位置可往返保存。
+#[test]
+fn network_legacy_positions() {
+    let mut layout: Magnets = serde_json::from_str(
+        r#"{"groups":[],"positions":[null,null,null,null,null,null,["screen",1,2]]}"#,
+    )
+    .unwrap();
+    assert_eq!(layout.positions[6], Some(("screen".into(), 1, 2)));
+    assert!(layout.positions[7].is_none());
+    layout.positions[7] = Some(("screen".into(), 3, 4));
+    let saved = serde_json::to_string(&layout).unwrap();
+    assert_eq!(serde_json::from_str::<Magnets>(&saved).unwrap(), layout);
+}
+
+#[test]
+fn sticky_note_legacy_slots() {
+    let layout: Magnets =
+        serde_json::from_str(r#"{"groups":[["Clock","Meter"]],"positions":[null,["screen",1,2]]}"#)
+            .unwrap();
+    assert_eq!(layout.positions[1], Some(("screen".into(), 1, 2)));
+    assert!(layout.positions[2].is_none());
+    let scene: DesktopScene = serde_json::from_str(r#"{"opacity":[1,2,3],"resident":true,"hidden":{},"positions":[null,null],"widgets":[{"enabled":true,"size":1,"opacity":2},{"enabled":false,"size":0,"opacity":0}]}"#).unwrap();
+    assert!(scene.widgets[0].enabled);
+    assert_eq!(scene.widgets[2], WidgetScene::default());
+}
+
 /// 需要持久化的常驻数据。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Base {
+    #[serde(default)]
+    pub magnets: Magnets,
+    /// 全局手动布局锁独立于每个盒子的锁，不随布局预设或临时唤出切换。
+    #[serde(default)]
+    pub layout_locked: bool,
     /// 只存盒 ID 和常驻位置，不回滚文件、归档或临时唤出状态。
     #[serde(default)]
     pub layouts: [Option<BTreeMap<String, Layout>>; 3],
+    /// 缺少扩展数据时仍只还原旧档的布局。
+    #[serde(default)]
+    pub scenes: [Option<DesktopScene>; 3],
     /// 全局鼠标手势须主动开启，旧配置默认不监听。
     #[serde(default)]
     pub desktop_gesture: bool,
@@ -395,7 +579,10 @@ fn default_hotkey() -> String {
 impl Default for Base {
     fn default() -> Self {
         Self {
+            scenes: Default::default(),
             layouts: Default::default(),
+            layout_locked: false,
+            magnets: Default::default(),
             resident: true,
             desktop_gesture: false,
             search_on_summon: false,
@@ -540,6 +727,9 @@ impl Session {
     ///
     /// 位置锁定只限制手动移动，折叠与内容操作不受影响。
     pub fn move_box(&mut self, base: &mut Base, id: &str, x: i32, y: i32) -> Result<()> {
+        if base.layout_locked {
+            bail!("桌面布局已锁定");
+        }
         if let Some(summon) = &mut self.summon {
             let overlay = summon.overlays.get_mut(id).context("盒子不在临时视图中")?;
             if overlay.locked {
@@ -569,6 +759,9 @@ impl Session {
         x: i32,
         y: i32,
     ) -> Result<()> {
+        if base.layout_locked {
+            bail!("桌面布局已锁定");
+        }
         if let Some(summon) = &mut self.summon {
             let overlay = summon.overlays.get_mut(id).context("盒子不在临时视图中")?;
             if overlay.locked {
@@ -722,6 +915,7 @@ impl Base {
             }
             self.boxes.remove(index);
         }
+        self.magnets.detach(&Member::Box(id.to_owned()));
         Ok(())
     }
 
@@ -877,6 +1071,23 @@ impl Base {
                 }
                 if !items.insert(item.id.clone()) {
                     bail!("条目 ID 重复：{}", item.id);
+                }
+            }
+        }
+        // 拒绝悬空盒 ID 与跨组重复，防止拖动时出现多个候选组合。
+        let mut members = BTreeSet::new();
+        for group in &self.magnets.groups {
+            if group.len() < 2 {
+                bail!("组合至少需要两个成员");
+            }
+            for member in group {
+                if !members.insert(member) {
+                    bail!("组合成员重复");
+                }
+                if let Member::Box(id) = member
+                    && !boxes.contains(id)
+                {
+                    bail!("组合引用的盒子不存在：{id}");
                 }
             }
         }
@@ -1120,5 +1331,20 @@ mod tests {
         assert!(broken.validate().is_err());
         assert!(base.rename(&first, "  ").is_err());
         assert!(base.box_by_id("不存在").is_none());
+    }
+}
+
+// 旧版本十槽不改变磁盘位置，两项新增插件位置分别往返。
+#[test]
+fn p2_positions() {
+    let mut layout: Magnets = serde_json::from_str(
+        r#"{"groups":[],"positions":[null,null,null,null,null,null,null,null,null,["screen",1,2]]}"#,
+    ).unwrap();
+    assert_eq!(layout.positions[9], Some(("screen".into(), 1, 2)));
+    assert_eq!(layout.positions[10..], [None, None]);
+    for i in [10, 11] {
+        layout.positions[i] = Some(("screen".into(), i as i32, 4));
+        let saved = serde_json::to_string(&layout).unwrap();
+        assert_eq!(serde_json::from_str::<Magnets>(&saved).unwrap(), layout);
     }
 }

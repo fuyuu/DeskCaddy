@@ -6,6 +6,7 @@
 
 mod actions;
 mod alignment;
+mod groups;
 mod panel;
 mod surface;
 pub(super) use actions::busy as restore_busy;
@@ -112,6 +113,8 @@ const BOX_SHAPE: usize = 6;
 const BOX_RESET_SIZE: usize = 7;
 const BOX_TRANSFER: usize = 100;
 /// 定时器按窗口隔离，只在折叠动画期间存在。
+const ZOOM_TIMER: usize = 11;
+const AUTO_TIMER: usize = 13;
 const FOLD_TIMER: usize = 9;
 /// 合并同一批图标完成通知，避免每个图标单独提交整个合成表面。
 const ICON_FRAME_TIMER: usize = 10;
@@ -215,6 +218,7 @@ impl Registry {
 /// 每段动画固定标题栏锚点和 DPI，每帧无需再枚举显示器。
 #[derive(Clone, Copy)]
 struct Animation {
+    automatic: bool,
     motion: Fold,
     rect: Rect,
     dpi: u32,
@@ -244,6 +248,8 @@ pub struct App {
     pending_icons: BTreeMap<String, Instant>,
     effects_enabled: bool,
     /// 动画中间状态不进入配置，结束后才提交最终折叠状态。
+    // 自动收起只改变当前视图，保留手动折叠偏好。
+    auto_hidden: std::collections::BTreeSet<String>,
     folds: BTreeMap<String, Animation>,
     /// 只有正在移动或缩放的盒子显示容量。
     preview_grid: Option<String>,
@@ -353,6 +359,13 @@ fn sync_escape() {
 fn on_hotkey(id: i32) {
     let action = APP.with(|cell| cell.borrow().as_ref()?.hotkeys.action(id));
     let Some(action) = action else { return };
+    // 场景键不进入临时唤出，也不需要打开设置窗口。
+    if let HotkeyAction::Scene(slot) = action {
+        if let Err(e) = panel::scene(slot, false) {
+            notify_user(&format!("场景切换失败：{e:#}"));
+        }
+        return;
+    }
     finish_all_folds();
     let entering = APP.with(|cell| {
         let mut cell = cell.borrow_mut();
@@ -437,7 +450,9 @@ fn update_layers(restore: bool) {
         });
         if let Some(layer) = layer {
             // 收回临时视图时重新套用常驻坐标。
-            if restore {
+            if restore
+                || APP.with_borrow(|s| s.as_ref().is_some_and(|a| a.auto_hidden.contains(&box_id)))
+            {
                 restore_position(hwnd, window, &box_id);
             } else {
                 repaint_box(&box_id);
@@ -454,7 +469,7 @@ fn header_hidden(app: &App, id: &str) -> Option<bool> {
     let b = app.base.box_by_id(id)?;
     let collapsed = match app.session.shown(&app.base, id)? {
         Shown::Temporary(l) => l.collapsed,
-        _ => b.layout.collapsed,
+        _ => b.layout.collapsed || app.auto_hidden.contains(id),
     };
     Some(b.hide_title && !collapsed)
 }
@@ -466,11 +481,13 @@ fn box_view(box_id: &str) -> Option<BoxView> {
         let app = cell.as_ref()?;
         let mut view = boxes::view(&app.base, box_id)?;
         view.header_hot = app.grids.get(box_id).is_some_and(|g| g.header_hot);
-        // 箭头优先跟随动画目标，其次跟随临时布局。
-        if let Some(animation) = app.folds.get(box_id) {
-            view.collapsed = animation.motion.collapsed;
+        // 收起时由窗口底边逐步裁剪内容，完成后才切换为纯标题栏。
+        if app.folds.contains_key(box_id) {
+            view.collapsed = false;
         } else if let Some(Shown::Temporary(layout)) = app.session.shown(&app.base, box_id) {
             view.collapsed = layout.collapsed;
+        } else {
+            view.collapsed |= app.auto_hidden.contains(box_id);
         }
         // 旧配置或右键折叠后保留展开入口，展开后恢复无标题模式。
         view.hide_title &= !view.collapsed;
@@ -580,7 +597,7 @@ fn paint_box(
             style.tile_opacity = 0;
         }
     }
-    let light = style.theme != crate::model::Theme::Dark;
+    let light = crate::ui::wallpaper::current(&style).0;
     let ink = if light { 0.1 } else { 1. };
     if style.theme == crate::model::Theme::Glass || style.border_opacity > 0 {
         crate::ui::scene::glass_finish(
@@ -711,6 +728,7 @@ fn paint_box(
         }
         if !active {
             grid_state.hovered = None;
+            grid_state.zoom = Default::default();
             return Ok(());
         }
         crate::ui::scene::paint_grid(
@@ -719,7 +737,7 @@ fn paint_box(
             &grid,
             &state.items,
             app.icons.as_mut(),
-            grid_state.hovered,
+            grid_state,
             light,
             style.tile_opacity,
         )
@@ -838,6 +856,7 @@ pub(crate) fn active_style() -> Option<Appearance> {
 
 /// 取消时清空草稿，回到最近一次成功应用的外观。
 pub(crate) fn preview_style(style: Option<Appearance>) {
+    let old_ink = active_style().map(|s| crate::ui::wallpaper::current(&s).0);
     let glass = active_style().is_some_and(|s| s.theme == crate::model::Theme::Glass);
     APP.with(|cell| {
         if let Some(app) = cell.borrow_mut().as_mut() {
@@ -846,7 +865,7 @@ pub(crate) fn preview_style(style: Option<Appearance>) {
     });
     refresh_styles();
     // 玻璃高光属于前景，调整透明度或取消预览时也要同步更新。
-    if glass {
+    if glass || old_ink != active_style().map(|s| crate::ui::wallpaper::current(&s).0) {
         repaint_all_boxes();
     }
 }
@@ -1104,11 +1123,78 @@ pub(super) fn persist() {
     }
 }
 
+/// 所有窗口实时读取同一个开关，新建盒子和刚启用的插件无需复制锁状态。
+fn layout_locked() -> bool {
+    APP.with_borrow(|s| s.as_ref().is_some_and(|a| a.base.layout_locked))
+}
+
+/// 系统菜单与已投递的标题栏拖动也须检查锁，系统自动重排仍可正常定位。
+fn blocked_layout_message(msg: u32, w: WPARAM) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SC_MOVE, SC_SIZE, WM_SYSCOMMAND};
+    (msg == WM_MOVING
+        || (msg == WM_NCLBUTTONDOWN && w.0 == HTCAPTION as usize)
+        || (msg == WM_SYSCOMMAND && matches!(w.0 as u32 & 0xfff0, SC_MOVE | SC_SIZE)))
+        && layout_locked()
+}
+
+/// 数据库提交后再重建差异窗口，避免 Win32 回调重入借用。
+fn restore_history(id: i64) -> Result<()> {
+    if drop_target::busy() {
+        bail!("正在处理文件，请稍后再试")
+    }
+    let (removed, added, moved) = APP.with_borrow_mut(|slot| -> Result<_> {
+        let a = slot.as_mut().context("未启动")?;
+        if a.read_only || a.session.summoning() || a.base.layout_locked {
+            bail!("请先结束唤出并解锁可写布局")
+        }
+        let positions = a.base.magnets.positions.clone();
+        a.base = crate::db::history::restore(&a.paths, &a.base, id)?;
+        let moved = std::array::from_fn(|i| positions[i] != a.base.magnets.positions[i]);
+        a.auto_hidden.clear();
+        a.grids.clear();
+        let mut removed = Vec::new();
+        a.boxes.retain(|key, w| {
+            if a.base.box_by_id(key).is_some() {
+                return true;
+            }
+            if let Some(icons) = a.icons.as_mut() {
+                icons.show(key, &a.paths, &[], 0);
+            }
+            removed.push(*w);
+            false
+        });
+        let added = a
+            .base
+            .boxes
+            .iter()
+            .filter(|b| !a.boxes.contains_key(&b.id))
+            .map(|b| b.id.clone())
+            .collect::<Vec<_>>();
+        Ok((removed, added, moved))
+    })?;
+    for win in removed {
+        close_deleted_box(win);
+    }
+    for key in added {
+        open_box_window(&key).context("布局已保存，请重启重建盒窗")?;
+    }
+    refresh_styles();
+    refresh_layers();
+    panel::refresh();
+    panel::widgets::restore_positions(moved)?;
+    Ok(())
+}
+
 /// 执行托盘菜单命令。
 fn handle_command(command: Command) {
     // 托盘操作会切换布局或退出，先把动画提交至原来的会话。
     finish_all_folds();
     match command {
+        Command::LayoutHistory(id) => {
+            if let Err(e) = restore_history(id) {
+                notify_user(&format!("恢复布局时出错。{e:#}"));
+            }
+        }
         Command::Panel => {
             if let Err(err) = panel::open() {
                 notify_user(&format!("打开控制面板失败。{err:#}"));
@@ -1156,6 +1242,17 @@ fn handle_command(command: Command) {
                 refresh_layers();
                 persist();
             }
+        }
+        Command::ToggleLayoutLock => {
+            // 复用文件操作期间的延迟保存和失败回滚，不覆盖单盒的锁定偏好。
+            APP.with_borrow_mut(|slot| {
+                if let Some(app) = slot.as_mut().filter(|app| !app.read_only) {
+                    app.base.layout_locked = !app.base.layout_locked;
+                }
+            });
+            alignment::clear();
+            persist();
+            repaint_all_boxes();
         }
         Command::ToggleResident => {
             APP.with(|cell| {
@@ -1231,6 +1328,8 @@ fn open_box_window(box_id: &str) -> Result<WindowId> {
     let hwnd = create_window(CLASS_NAME, None, rect.left, rect.top, width, height, false)
         .with_context(|| format!("创建收纳盒窗口 {box_id} 失败"))?;
     let mut moved = false;
+    let mut tracking = false;
+    let mut pending_hide = None;
     let mut sizing: Option<SizeDrag> = None;
     let mut press = Press::default();
     let mut click = crate::ui::grid::ItemClick::default();
@@ -1242,7 +1341,54 @@ fn open_box_window(box_id: &str) -> Result<WindowId> {
             window,
             Role::Box,
             Box::new(move |_id, msg, w, lparam| {
+                if blocked_layout_message(msg, w) {
+                    return Some(LRESULT(0));
+                }
+                // 每次进入只登记一次，空白区、标题和缩放边缘均可触发离开。
+                if msg == WM_MOUSELEAVE || (msg == WM_MOUSEMOVE && !tracking) {
+                    let hide = msg == WM_MOUSELEAVE;
+                    // 安全：当前线程拥有该窗口，系统同步读取跟踪参数。
+                    unsafe {
+                        tracking = !hide
+                            && TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                ..Default::default()
+                            })
+                            .is_ok();
+                        let _ = KillTimer(Some(hwnd), AUTO_TIMER);
+                        pending_hide = None;
+                        if should_auto_fold(&id, hide)
+                            && SetTimer(Some(hwnd), AUTO_TIMER, if hide { 450 } else { 150 }, None)
+                                != 0
+                        {
+                            pending_hide = Some(hide);
+                        }
+                    }
+                }
                 match msg {
+                    WM_TIMER if w.0 == AUTO_TIMER => {
+                        // 安全：只操作本窗口计时器，拖动与捕获期间延后处理。
+                        unsafe {
+                            if moved
+                                || sizing.is_some()
+                                || click.active()
+                                || !GetCapture().0.is_null()
+                                || super::drop_source::current().is_some()
+                                || drop_target::busy()
+                            {
+                                return Some(LRESULT(0));
+                            }
+                            let _ = KillTimer(Some(hwnd), AUTO_TIMER);
+                        }
+                        if let Some(hide) = pending_hide.take()
+                            && should_auto_fold(&id, hide)
+                        {
+                            start_fold(hwnd, &id, true);
+                        }
+                        return Some(LRESULT(0));
+                    }
                     WM_MOUSEWHEEL | WM_MOUSELEAVE | WM_SHOWWINDOW | WM_SIZE => {
                         if msg != WM_MOUSELEAVE && click.active() {
                             click.cancel();
@@ -1293,6 +1439,12 @@ fn open_box_window(box_id: &str) -> Result<WindowId> {
                     }
                     WM_CAPTURECHANGED | windows::Win32::UI::WindowsAndMessaging::WM_CANCELMODE => {
                         alignment::clear();
+                        if msg == windows::Win32::UI::WindowsAndMessaging::WM_CANCELMODE && moved {
+                            groups::cancel(hwnd);
+                            moved = false;
+                            set_grid_preview(None);
+                            restore_position(hwnd, window, &id);
+                        }
                         click.cancel();
                         press = Press::default();
                         if sizing.take().is_some() {
@@ -1300,6 +1452,23 @@ fn open_box_window(box_id: &str) -> Result<WindowId> {
                             release_item(hwnd);
                             restore_position(hwnd, window, &id);
                         }
+                    }
+                    WM_TIMER if w.0 == alignment::GUIDE_TIMER => {
+                        alignment::tick(hwnd);
+                        return Some(LRESULT(0));
+                    }
+                    WM_TIMER if w.0 == ZOOM_TIMER => {
+                        let running = APP.with_borrow(|slot| {
+                            slot.as_ref()
+                                .and_then(|app| app.grids.get(&id))
+                                .is_some_and(|grid| grid.zoom.running(Instant::now()))
+                        });
+                        if !running {
+                            // 安全：仅停止本盒窗的悬停计时器，最后一帧绘制精确终态。
+                            let _ = unsafe { KillTimer(Some(hwnd), ZOOM_TIMER) };
+                        }
+                        repaint_box(&id);
+                        return Some(LRESULT(0));
                     }
                     WM_TIMER if w.0 == FOLD_TIMER => {
                         step_fold(hwnd, window, &id, false);
@@ -1314,14 +1483,16 @@ fn open_box_window(box_id: &str) -> Result<WindowId> {
                         }
                         // 安全：仅在系统移动回调内修改建议矩形，测试空参数不解引用。
                         if let Some(r) = unsafe { (lparam.0 as *mut RECT).as_mut() } {
-                            alignment::moving(hwnd, r);
+                            groups::moving(hwnd, r);
                             return Some(LRESULT(1));
                         }
                     }
                     WM_EXITSIZEMOVE if std::mem::take(&mut moved) => {
                         alignment::clear();
                         set_grid_preview(None);
-                        finish_drag(hwnd, &id);
+                        if !groups::finish(hwnd) {
+                            finish_drag(hwnd, &id);
+                        }
                         restore_position(hwnd, window, &id);
                     }
                     WM_DISPLAYCHANGE | WM_SETTINGCHANGE
@@ -1335,6 +1506,17 @@ fn open_box_window(box_id: &str) -> Result<WindowId> {
                         restore_position(hwnd, window, &id);
                         // 系统透明度或显示设备恢复后重新尝试原偏好。
                         refresh_styles();
+                    }
+                    WM_SETTINGCHANGE
+                        if w.0
+                            == windows::Win32::UI::WindowsAndMessaging::SPI_SETDESKWALLPAPER.0
+                                as usize =>
+                    {
+                        // 更换壁纸可能同时改变文字对比度和高斯画刷。
+                        if crate::ui::wallpaper::invalidate() {
+                            refresh_styles();
+                            repaint_all_boxes();
+                        }
                     }
                     WM_SETTINGCHANGE => {
                         // 与工作区无关的 Shell 广播不重新定位窗口。透明效果实际变化时才更新画刷。
@@ -1410,7 +1592,11 @@ fn current_layout(id: &str) -> Option<crate::model::Layout> {
         let app = app.as_ref()?;
         match app.session.shown(&app.base, id)? {
             Shown::Temporary(layout) => Some(layout),
-            _ => Some(app.base.box_by_id(id)?.layout.clone()),
+            _ => {
+                let mut layout = app.base.box_by_id(id)?.layout.clone();
+                layout.collapsed |= app.auto_hidden.contains(id);
+                Some(layout)
+            }
         }
     })
 }
@@ -1603,6 +1789,10 @@ struct SizeDrag {
 impl SizeDrag {
     /// 矩形支持四边四角，锁定位置时只允许向右或向下调整。
     fn begin(hwnd: HWND, id: &str, pos: LPARAM, pressed: bool) -> Option<Self> {
+        // 全局锁同时固定尺寸，单盒位置锁仍可向右下调整。
+        if layout_locked() {
+            return None;
+        }
         use windows::Win32::UI::WindowsAndMessaging::{
             IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SetCursor,
         };
@@ -1834,6 +2024,21 @@ fn grid_pointer(hwnd: HWND, id: &str, msg: u32, w: WPARAM, pos: LPARAM, tip: &mu
             WM_MOUSEMOVE | WM_LBUTTONDOWN => view.hover(&grid, x - offset, y - offset),
             _ => view.hovered.take().is_some(),
         };
+        if changed {
+            // 仅鼠标进出使用过渡，滚动或布局变化立即清除旧位置的高亮。
+            let now = Instant::now();
+            let animate = matches!(msg, WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN)
+                && animations_enabled();
+            view.zoom.change(view.hovered, now, animate);
+            // 安全：当前消息线程持有盒窗，定时器不使用回调，创建失败直接到终点。
+            unsafe {
+                if !view.zoom.running(now) {
+                    let _ = KillTimer(Some(hwnd), ZOOM_TIMER);
+                } else if SetTimer(Some(hwnd), ZOOM_TIMER, 16, None) == 0 {
+                    view.zoom.change(view.hovered, now, false);
+                }
+            }
+        }
         (changed || header_changed).then(|| {
             view.hovered
                 .and_then(|i| items.get(i))
@@ -2131,7 +2336,10 @@ fn handle_pointer(
             if press.drag(x - offset, y - offset, dx, dy) {
                 let _ = ReleaseCapture();
                 // 锁定时拖动同样取消点击，但不启动移动循环。
-                if msg == WM_MOUSEMOVE && current_layout(id).is_some_and(|layout| !layout.locked) {
+                if msg == WM_MOUSEMOVE
+                    && !layout_locked()
+                    && current_layout(id).is_some_and(|layout| !layout.locked)
+                {
                     step_fold(hwnd, window, id, true);
                     let mut point = POINT::default();
                     if GetCursorPos(&mut point).is_ok() {
@@ -2230,6 +2438,29 @@ fn animations_enabled() -> bool {
 
 /// 标题和菜单共用入口，连续点击从当前时间对应的高度反向。
 fn toggle_collapsed(hwnd: HWND, id: &str) {
+    start_fold(hwnd, id, false);
+}
+
+// 手动折叠与临时唤出由用户控制，自动动画可在中途反向。
+fn should_auto_fold(id: &str, hide: bool) -> bool {
+    APP.with_borrow(|slot| {
+        let Some(app) = slot.as_ref() else {
+            return false;
+        };
+        if !matches!(app.session.shown(&app.base, id), Some(Shown::Resident))
+            || app.base.box_by_id(id).is_none_or(|b| b.layout.collapsed)
+        {
+            return false;
+        }
+        match app.folds.get(id) {
+            Some(a) => a.automatic && a.motion.collapsed != hide,
+            None => app.auto_hidden.contains(id) != hide,
+        }
+    })
+}
+
+// 自动与手动共用相同的视口、缓动和系统动画开关。
+fn start_fold(hwnd: HWND, id: &str, automatic: bool) {
     let Some(layout) = current_layout(id) else {
         return;
     };
@@ -2247,8 +2478,15 @@ fn toggle_collapsed(hwnd: HWND, id: &str) {
             None => (rect.height(), !layout.collapsed),
         };
         let motion = Fold::new(now, from, target, area, animate);
-        app.folds
-            .insert(id.to_owned(), Animation { motion, rect, dpi });
+        app.folds.insert(
+            id.to_owned(),
+            Animation {
+                automatic,
+                motion,
+                rect,
+                dpi,
+            },
+        );
         Some((window, motion.frame(now).1))
     });
     let Some((window, instant)) = pending else {
@@ -2281,7 +2519,14 @@ fn step_fold(hwnd: HWND, window: WindowId, id: &str, settle: bool) {
                 Shown::Temporary(layout) => layout.collapsed,
                 _ => app.base.box_by_id(id)?.layout.collapsed,
             };
-            if collapsed != motion.collapsed {
+            if !app.session.summoning() {
+                if animation.automatic && motion.collapsed {
+                    app.auto_hidden.insert(id.to_owned());
+                } else {
+                    app.auto_hidden.remove(id);
+                }
+            }
+            if !animation.automatic && collapsed != motion.collapsed {
                 match app.session.toggle_collapsed(&mut app.base, id) {
                     Ok(_) => save = !app.session.summoning(),
                     Err(err) => eprintln!("提交折叠状态失败：{err:#}"),
@@ -2466,6 +2711,7 @@ fn show_box_menu(hwnd: HWND, box_id: &str, point: POINT) {
             w!("锁定位置")
         };
         let _ = AppendMenuW(menu, MF_STRING, BOX_CMD_LOCK, label);
+        groups::append(menu, hwnd);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let kind = APP.with_borrow(|s| s.as_ref()?.base.box_by_id(box_id).map(|b| b.kind));
         let mapped = kind == Some(crate::model::Kind::Mapped);
@@ -2537,6 +2783,7 @@ fn show_box_menu(hwnd: HWND, box_id: &str, point: POINT) {
         );
         let _ = DestroyMenu(menu);
         match picked.0 as usize {
+            cmd if groups::COMMANDS.contains(&cmd) => groups::command(hwnd, cmd),
             BOX_RESTORE => run_box_action(Some(box_id), false, None),
             BOX_DELETE => run_box_action(Some(box_id), true, None),
             cmd if cmd >= BOX_TRANSFER => {
@@ -3126,6 +3373,14 @@ impl Host {
         let mut hotkeys = Hotkeys::new(host.control().context("缺少快捷键控制窗")?);
         // 首次注册失败仍允许打开设置及通过托盘显示全部。
         let conflict = hotkeys.replace(&loaded.base.hotkey, || Ok(())).err();
+        let mut scene_errors = Vec::new();
+        if !loaded.read_only {
+            for slot in 0..3 {
+                if let Err(e) = hotkeys.bind_scene(slot) {
+                    scene_errors.push(e.to_string());
+                }
+            }
+        }
         // 图标服务不可用时保留名称和占位图，盒窗仍可正常操作。
         let icons = Icons::start(paths.clone(), host.control().context("缺少图标通知窗口")?)
             .map_err(|err| eprintln!("启动图标读取线程失败：{err:#}"))
@@ -3144,6 +3399,7 @@ impl Host {
                 icons,
                 pending_icons: Default::default(),
                 effects_enabled: false,
+                auto_hidden: Default::default(),
                 folds: BTreeMap::new(),
                 preview_grid: None,
                 next_id: 0,
@@ -3173,6 +3429,9 @@ impl Host {
         }
         refresh_styles();
         refresh_layers();
+        if !scene_errors.is_empty() {
+            notify_user(&scene_errors.join("、"));
+        }
         if let Some(err) = conflict {
             notify_user(&format!("快捷键不可用，请从托盘设置更换。{err}"));
         }
@@ -3366,10 +3625,25 @@ fn popup_tray() {
             .map(|app| (app.base.resident, app.session.summoning()))
             .unwrap_or((true, false))
     });
+    let history = APP
+        .with_borrow(|s| {
+            s.as_ref()
+                .filter(|a| {
+                    !a.read_only && !summoning && !a.base.layout_locked && !drop_target::busy()
+                })
+                .map(|a| a.paths.clone())
+        })
+        .map(|p| crate::db::history::list(&p))
+        .transpose()
+        .unwrap_or_else(|e| {
+            notify_user(&format!("读取布局历史失败。{e:#}"));
+            None
+        })
+        .unwrap_or_default();
     let picked = TRAY.with(|cell| {
         cell.borrow()
             .as_ref()
-            .and_then(|tray| tray.popup(resident, summoning))
+            .and_then(|tray| tray.popup_with_lock(resident, summoning, layout_locked(), &history))
     });
     if let Some(command) = picked {
         handle_command(command);
@@ -3667,6 +3941,15 @@ mod tests {
         assert_eq!(hover(), None);
         host.send(win, WM_MOUSEMOVE, WPARAM(0), point);
         assert_eq!(hover(), Some(4));
+        // 模拟消息延迟到达，缩放应精确到达终点并释放窗口计时器。
+        std::thread::sleep(Duration::from_millis(120));
+        host.send(win, WM_TIMER, WPARAM(ZOOM_TIMER), LPARAM(0));
+        APP.with_borrow(|slot| {
+            let grid = &slot.as_ref().unwrap().grids[&id];
+            assert_eq!(grid.zoom.amount(4, Instant::now()), 1.);
+        });
+        // 安全：只检查当前隔离窗口的悬停计时器。
+        assert!(unsafe { KillTimer(Some(hwnd), ZOOM_TIMER) }.is_err());
         host.send(win, WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
         assert_eq!(hover(), None);
         host.send(win, WM_MOUSEWHEEL, WPARAM(120 << 16), point);
@@ -3959,11 +4242,40 @@ mod tests {
             l.height = 420;
         });
         drop(host);
-        let restarted = Host::launch(&paths)?;
+        // 原线程的 DispatcherQueue 异步关闭，在新线程模拟重启，只传入隔离路径。
+        let size = std::thread::spawn(move || -> Result<_> {
+            let restarted = Host::launch(&paths)?;
+            let mut rect = RECT::default();
+            // 安全：窗口属于重启后的当前线程，输出矩形在调用期间有效。
+            unsafe { GetClientRect(restarted.hwnd(win).unwrap(), &mut rect)? };
+            Ok((rect.right, rect.bottom))
+        })
+        .join()
+        .unwrap()?;
+        assert_eq!(size, (px(180), px(420)));
+        Ok(())
+    }
+
+    #[test]
+    fn wallpaper_change_refreshes_box() -> Result<()> {
+        use crate::ui::wallpaper::cached_for_test;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let tmp = tempdir()?;
+        let host = Host::launch(&Paths::sandbox(tmp.path())?)?;
+        let hwnd = host.hwnd(WindowId(1)).unwrap();
+        let before = active_style();
+        cached_for_test(None);
+        // 安全：仅向当前线程的样例盒窗发送通知，不调用系统壁纸设置接口。
         unsafe {
-            GetClientRect(restarted.hwnd(win).unwrap(), &mut r)?;
+            SendMessageW(
+                hwnd,
+                WM_SETTINGCHANGE,
+                Some(WPARAM(SPI_SETDESKWALLPAPER.0 as usize)),
+                None,
+            );
         }
-        assert_eq!((r.right, r.bottom), (px(180), px(420)));
+        assert!(cached_for_test(None).is_some());
+        assert_eq!(before, active_style());
         Ok(())
     }
 
@@ -4146,6 +4458,43 @@ mod tests {
             r.bottom - r.top
         };
         let expanded = height();
+        // 空白区也要响应离开，悬停复原且不写入常驻布局。
+        let pointer = |msg| host.send(window, msg, WPARAM(0), LPARAM((12 << 16) | 70));
+        let expire = || {
+            host.send(window, WM_TIMER, WPARAM(AUTO_TIMER), LPARAM(0));
+            wait();
+        };
+        pointer(WM_MOUSEMOVE);
+        pointer(WM_MOUSELEAVE);
+        pointer(WM_MOUSEMOVE);
+        expire();
+        assert_eq!(height(), expanded);
+        // 按住标题时即便收到离开通知也不能打断拖动。
+        host.send(window, WM_LBUTTONDOWN, WPARAM(1), LPARAM((12 << 16) | 70));
+        pointer(WM_MOUSELEAVE);
+        expire();
+        assert_eq!(height(), expanded);
+        host.send(window, WM_LBUTTONUP, WPARAM(0), LPARAM((12 << 16) | 170));
+        expire();
+        assert!(height() < expanded);
+        let hidden_height = height();
+        // 唤出使用原始展开高度，退出后恢复自动收起的视图。
+        APP.with_borrow_mut(|s| {
+            let app = s.as_mut().unwrap();
+            app.session.summon(&app.base);
+        });
+        update_layers(false);
+        assert_eq!(height(), expanded);
+        pointer(WM_MOUSEMOVE);
+        pointer(WM_MOUSELEAVE);
+        expire();
+        assert_eq!(height(), expanded);
+        handle_command(Command::Dismiss);
+        assert_eq!(height(), hidden_height);
+        assert!(!store::load(&paths)?.base.boxes[0].layout.collapsed);
+        pointer(WM_MOUSEMOVE);
+        expire();
+        assert_eq!(height(), expanded);
         // 模拟一次只有按下与松开消息的快速拖动，不能触发折叠。
         host.send(window, WM_LBUTTONDOWN, WPARAM(1), LPARAM((12 << 16) | 70));
         host.send(window, WM_LBUTTONUP, WPARAM(0), LPARAM((12 << 16) | 170));
@@ -4159,6 +4508,7 @@ mod tests {
         click();
         // 有动画时，尚未到达终点前不写入折叠状态。
         if APP.with(|cell| cell.borrow().as_ref().unwrap().folds.contains_key(&id)) {
+            assert!(!box_view(&id).unwrap().collapsed);
             assert!(!current_layout(&id).unwrap().collapsed);
             assert!(!store::load(&paths)?.base.boxes[0].layout.collapsed);
         }
@@ -4434,6 +4784,116 @@ mod tests {
     }
 
     #[test]
+    fn layout_history_native() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let root = tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let host = Host::launch(&paths)?;
+        let hwnd = host.hwnd(WindowId(1)).unwrap();
+        let original = store::load(&paths)?.base;
+        let mut rect = RECT::default();
+        // 安全：测试线程只对自己的沙盒盒窗发送同步移动消息。
+        unsafe {
+            GetWindowRect(hwnd, &mut rect)?;
+            host.send(WindowId(1), WM_MOVING, WPARAM(0), LPARAM(0));
+            SetWindowPos(
+                hwnd,
+                None,
+                rect.left + 48,
+                rect.top + 32,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+            )?;
+            host.send(WindowId(1), WM_EXITSIZEMOVE, WPARAM(0), LPARAM(0));
+        }
+        assert_ne!(
+            store::load(&paths)?.base.boxes[0].layout,
+            original.boxes[0].layout
+        );
+        handle_command(Command::NewBox);
+        let history = crate::db::history::list(&paths)?;
+        assert_eq!(history.len(), 2);
+        handle_command(Command::LayoutHistory(history[0].0));
+        assert_eq!(APP.with_borrow(|s| s.as_ref().unwrap().boxes.len()), 1);
+        drop(host);
+        let host = Host::launch(&paths)?;
+        handle_command(Command::LayoutHistory(history[1].0));
+        assert_eq!(store::load(&paths)?.base, original);
+        let mut after = RECT::default();
+        // 安全：重新启动后使用新宿主的窗口句柄。
+        unsafe {
+            GetWindowRect(host.hwnd(WindowId(1)).unwrap(), &mut after)?;
+        }
+        assert_eq!(rect, after);
+        Ok(())
+    }
+
+    #[test]
+    fn global_layout_lock_native() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let root = tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let host = Host::launch(&paths)?;
+        host.show_panel()?;
+        let panel = panel::window().unwrap();
+        let h = host.hwnd(WindowId(1)).unwrap();
+        // 安全：面板与组件均属于本测试线程，移动消息只同步使用栈上矩形。
+        unsafe {
+            let click = |id| SendDlgItemMessageW(panel, id, BM_CLICK, WPARAM(0), LPARAM(0));
+            click(171);
+            click(237);
+            let saved = store::load(&paths)?.base;
+            assert_eq!(serde_json::to_value(&saved)?["layout_locked"], true);
+            let id = &saved.boxes[0].id;
+            assert!(!saved.boxes[0].layout.locked);
+            assert!(box_view(id).unwrap().locked);
+            assert!(SizeDrag::begin(h, id, LPARAM(0), false).is_none());
+            let mut r = RECT {
+                left: 1,
+                top: 1,
+                right: 201,
+                bottom: 101,
+            };
+            let before = r;
+            SendMessageW(h, WM_MOVING, None, Some(LPARAM((&raw mut r) as isize)));
+            assert_eq!(r, before);
+            assert_eq!(alignment::visible_count(), 0);
+            click(230);
+            click(231);
+            click(232);
+            let widgets: Vec<_> = panel::widgets::handles().collect();
+            assert_eq!(widgets.len(), 2);
+            for &widget in &widgets {
+                assert_eq!(
+                    SendMessageW(widget, WM_NCHITTEST, None, None).0,
+                    HTCLIENT as isize
+                );
+            }
+            click(171);
+            // 模拟托盘命令解锁，设置页也应同步取消勾选。
+            assert_eq!(
+                SendDlgItemMessageW(panel, 237, BM_GETCHECK, WPARAM(0), LPARAM(0)).0,
+                1
+            );
+            handle_command(Command::ToggleLayoutLock);
+            assert_eq!(
+                SendDlgItemMessageW(panel, 237, BM_GETCHECK, WPARAM(0), LPARAM(0)).0,
+                0
+            );
+            assert!(!store::load(&paths)?.base.layout_locked);
+            assert!(!box_view(id).unwrap().locked);
+            for widget in widgets {
+                assert_eq!(
+                    SendMessageW(widget, WM_NCHITTEST, None, None).0,
+                    HTCAPTION as isize
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn polish_drag_alignment() -> Result<()> {
         use windows::Win32::UI::WindowsAndMessaging::*;
         let root = tempdir()?;
@@ -4462,6 +4922,18 @@ mod tests {
             );
             assert_eq!(alignment::visible_count(), 2);
             assert_eq!((proposed.left, proposed.top), (r.left, r.bottom + gap));
+            assert!(alignment::label_visible());
+            SendMessageW(hwnd, WM_CANCELMODE, None, None);
+            assert_eq!(alignment::visible_count(), 0);
+            assert!(KillTimer(Some(hwnd), alignment::GUIDE_TIMER).is_err());
+            assert!(!alignment::label_visible());
+            SendMessageW(
+                hwnd,
+                WM_MOVING,
+                None,
+                Some(LPARAM((&raw mut proposed) as isize)),
+            );
+            assert!(alignment::label_visible());
             assert_eq!(
                 (
                     proposed.right - proposed.left,
@@ -4471,6 +4943,8 @@ mod tests {
             );
             SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None);
             assert_eq!(alignment::visible_count(), 0);
+            assert!(KillTimer(Some(hwnd), alignment::GUIDE_TIMER).is_err());
+            assert!(!alignment::label_visible());
         }
         Ok(())
     }
@@ -4605,6 +5079,586 @@ mod tests {
     }
 
     #[test]
+    fn disk_entry() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let root = tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let host = Host::launch(&paths)?;
+        host.show_panel()?;
+        let panel = panel::window().unwrap();
+        // 安全：只同步操作本线程测试窗口。
+        unsafe {
+            let click = |h, id| -> Result<()> {
+                let b = GetDlgItem(Some(h), id)?;
+                assert!(IsWindowVisible(b).as_bool());
+                SendMessageW(b, BM_CLICK, None, None);
+                Ok(())
+            };
+            click(panel, 230)?;
+            SendMessageW(panel, WM_VSCROLL, Some(WPARAM((608 << 16) | 4)), None);
+            let mut bounds = windows::Win32::Foundation::RECT::default();
+            GetWindowRect(panel, &mut bounds)?;
+            for id in [285, 281, 282, 283, 284] {
+                let mut r = windows::Win32::Foundation::RECT::default();
+                GetWindowRect(GetDlgItem(Some(panel), id)?, &mut r)?;
+                assert!(r.top >= bounds.top && r.bottom <= bounds.bottom);
+                click(panel, id)?;
+            }
+
+            let widget = panel::widgets::slots()[9].context("磁盘监控未启用")?;
+            use panel::widgets::disk::snapshot;
+            let old = snapshot().context("未启动采样")?;
+            SendMessageW(
+                widget,
+                WM_POWERBROADCAST,
+                Some(WPARAM(PBT_APMRESUMEAUTOMATIC as usize)),
+                None,
+            );
+            let fresh = snapshot().context("未恢复采样")?;
+            assert!(!std::sync::Arc::ptr_eq(&old, &fresh));
+            for _ in 0..100 {
+                if fresh.lock().unwrap().is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(fresh.lock().unwrap().is_some());
+            SendMessageW(widget, WM_TIMER, Some(WPARAM(1)), None);
+            let conn = crate::db::Database::reader(&paths)?;
+            let saved: String = conn.query_row(
+                "SELECT value FROM settings WHERE key='plugin_disk_style'",
+                [],
+                |row| row.get(0),
+            )?;
+            let style: serde_json::Value = serde_json::from_str(&saved)?;
+            for key in ["size", "theme", "opacity", "corner"] {
+                assert_eq!(style[key], 1);
+            }
+            drop(conn);
+            click(panel, 285)?;
+            assert!(panel::widgets::slots()[9].is_none());
+            assert!(snapshot().is_none());
+        }
+        Ok(())
+    }
+    #[test]
+    fn battery_entry() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let root = tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let host = Host::launch(&paths)?;
+        host.show_panel()?;
+        let panel = panel::window().unwrap();
+        // 安全：只同步操作本线程测试窗口。
+        unsafe {
+            let click = |h, id| -> Result<()> {
+                let b = GetDlgItem(Some(h), id)?;
+                assert!(IsWindowVisible(b).as_bool());
+                SendMessageW(b, BM_CLICK, None, None);
+                Ok(())
+            };
+            click(panel, 230)?;
+            SendMessageW(panel, WM_VSCROLL, Some(WPARAM((608 << 16) | 4)), None);
+            let mut bounds = windows::Win32::Foundation::RECT::default();
+            GetWindowRect(panel, &mut bounds)?;
+            for id in [280, 276, 277, 278, 279] {
+                let mut r = windows::Win32::Foundation::RECT::default();
+                GetWindowRect(GetDlgItem(Some(panel), id)?, &mut r)?;
+                assert!(r.top >= bounds.top && r.bottom <= bounds.bottom);
+                click(panel, id)?;
+            }
+
+            let widget = panel::widgets::slots()[8].context("电池监控未启用")?;
+            // 模拟恢复与电源切换，确保每次通知都实际触发系统查询。
+            use panel::widgets::READS;
+            for event in [PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMPOWERSTATUSCHANGE] {
+                let before = READS.get();
+                SendMessageW(widget, WM_POWERBROADCAST, Some(WPARAM(event as usize)), None);
+                assert_eq!(READS.get(), before + 1);
+            }
+            let before = READS.get();
+            SendMessageW(widget, WM_TIMER, Some(WPARAM(1)), None);
+            assert_eq!(READS.get(), before + 1);
+            let conn = crate::db::Database::reader(&paths)?;
+            let saved: String = conn.query_row(
+                "SELECT value FROM settings WHERE key='plugin_battery_style'",
+                [],
+                |row| row.get(0),
+            )?;
+            let style: serde_json::Value = serde_json::from_str(&saved)?;
+            for key in ["size", "theme", "opacity", "corner"] {
+                assert_eq!(style[key], 1);
+            }
+            drop(conn);
+            click(panel, 280)?;
+            assert!(panel::widgets::slots()[8].is_none());
+        }
+        Ok(())
+    }
+    #[test]
+    fn network_entry() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let root = tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let host = Host::launch(&paths)?;
+        host.show_panel()?;
+        let panel = panel::window().unwrap();
+        // 安全：只同步操作本线程测试窗口。
+        unsafe {
+            let click = |h, id| -> Result<()> {
+                let b = GetDlgItem(Some(h), id)?;
+                assert!(IsWindowVisible(b).as_bool());
+                SendMessageW(b, BM_CLICK, None, None);
+                Ok(())
+            };
+            click(panel, 230)?;
+            SendMessageW(panel, WM_VSCROLL, Some(WPARAM((532 << 16) | 4)), None);
+            let mut bounds = windows::Win32::Foundation::RECT::default();
+            GetWindowRect(panel, &mut bounds)?;
+            for id in [275, 271, 272, 273, 274] {
+                let mut r = windows::Win32::Foundation::RECT::default();
+                GetWindowRect(GetDlgItem(Some(panel), id)?, &mut r)?;
+                assert!(r.top >= bounds.top && r.bottom <= bounds.bottom);
+                click(panel, id)?;
+            }
+
+            let h = panel::widgets::slots()[7].context("网速监控未启用")?;
+            SendMessageW(h, WM_TIMER, Some(WPARAM(1)), None);
+            let conn = crate::db::Database::reader(&paths)?;
+            let saved: String = conn.query_row(
+                "SELECT value FROM settings WHERE key='plugin_network_style'",
+                [],
+                |row| row.get(0),
+            )?;
+            let style: serde_json::Value = serde_json::from_str(&saved)?;
+            for key in ["size", "theme", "opacity", "corner"] {
+                assert_eq!(style[key], 1);
+            }
+            drop(conn);
+            click(panel, 275)?;
+            assert!(panel::widgets::slots()[7].is_none());
+        }
+        Ok(())
+    }
+    // 天气插件入口和独立设置均使用隔离库，换线程模拟重启。
+    #[test]
+    fn weather_restart() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        fn tap(h: HWND, x: i32, y: i32) {
+            // 安全：测试仅向本线程创建的插件窗口同步发送客户区点击。
+            unsafe {
+                let mut r = windows::Win32::Foundation::RECT::default();
+                GetWindowRect(h, &mut r).unwrap();
+                let scale = |v: i32| v * (r.right - r.left) / 320;
+                SendMessageW(
+                    h,
+                    WM_LBUTTONUP,
+                    None,
+                    Some(LPARAM(((scale(y) << 16) | scale(x)) as isize)),
+                );
+            }
+        }
+        let root = tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let host = Host::launch(&paths)?;
+        host.show_panel()?;
+        let panel = panel::window().unwrap();
+        // 安全：只同步操作本线程测试窗口。
+        unsafe {
+            let click = |h, id| -> Result<()> {
+                let b = GetDlgItem(Some(h), id)?;
+                assert!(IsWindowVisible(b).as_bool());
+                SendMessageW(b, BM_CLICK, None, None);
+                Ok(())
+            };
+            click(panel, 230)?;
+            SendMessageW(panel, WM_VSCROLL, Some(WPARAM((456 << 16) | 4)), None);
+            let mut bounds = windows::Win32::Foundation::RECT::default();
+            GetWindowRect(panel, &mut bounds)?;
+            for id in [270, 266, 267, 268, 269] {
+                let mut r = windows::Win32::Foundation::RECT::default();
+                GetWindowRect(GetDlgItem(Some(panel), id)?, &mut r)?;
+                assert!(r.top >= bounds.top && r.bottom <= bounds.bottom);
+                click(panel, id)?;
+            }
+
+            let h = panel::widgets::handles().next().context("天气")?;
+            use panel::widgets::{mock_weather, weather_lines};
+            assert_eq!(weather_lines()[1], "请先选城");
+            tap(h, 230, 190);
+            assert_eq!(weather_lines()[4], "请先选城");
+            tap(h, 90, 190);
+            assert!(weather_lines()[0].contains("北京"));
+            assert!(weather_lines()[4].contains("离线"));
+            for ok in [false, true, false] {
+                mock_weather(ok);
+                tap(h, 230, 190);
+                assert_eq!(weather_lines()[4].split_whitespace().next(), Some("刷新中"));
+                SendMessageW(h, WM_TIMER, Some(WPARAM(1)), None);
+                if !ok {
+                    assert!(weather_lines()[4].contains("刷新失败"));
+                }
+            }
+            assert!(weather_lines()[1].contains("22.5"));
+            assert!(weather_lines()[3].contains("雨"));
+        }
+        drop(host);
+        std::thread::spawn(move || -> Result<()> {
+            let _host = Host::launch(&paths)?;
+            let h = panel::widgets::slots()[6].unwrap();
+            let lines = panel::widgets::weather_lines();
+            assert!(
+                lines[0].contains("北京") && lines[1].contains("22.5") && lines[4].contains("缓存")
+            );
+            tap(h, 90, 190);
+            assert!(panel::widgets::weather_lines()[0].contains("上海"));
+            assert_eq!(panel::widgets::weather_lines()[1], "暂无数据");
+
+            let json: String = crate::db::Database::reader(&paths)?.query_row(
+                "SELECT value FROM settings WHERE key='plugin_weather_style'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&json)?,
+                serde_json::json!({"size":1,"theme":1,"opacity":1,"corner":1})
+            );
+            Ok(())
+        })
+        .join()
+        .unwrap()
+    }
+
+    // 番茄钟插件入口和独立设置均使用隔离库，换线程模拟重启。
+    #[test]
+    fn pomodoro_restart() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        fn tap(h: HWND, x: i32, y: i32) {
+            // 安全：测试仅向本线程创建的插件窗口同步发送客户区点击。
+            unsafe {
+                let mut r = windows::Win32::Foundation::RECT::default();
+                GetWindowRect(h, &mut r).unwrap();
+                let scale = |v: i32| v * (r.right - r.left) / 320;
+                SendMessageW(
+                    h,
+                    WM_LBUTTONUP,
+                    None,
+                    Some(LPARAM(((scale(y) << 16) | scale(x)) as isize)),
+                );
+            }
+        }
+        let root = tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let host = Host::launch(&paths)?;
+        host.show_panel()?;
+        let panel = panel::window().unwrap();
+        // 安全：只同步操作本线程测试窗口。
+        unsafe {
+            let click = |h, id| -> Result<()> {
+                let b = GetDlgItem(Some(h), id)?;
+                assert!(IsWindowVisible(b).as_bool());
+                SendMessageW(b, BM_CLICK, None, None);
+                Ok(())
+            };
+            click(panel, 230)?;
+            SendMessageW(panel, WM_VSCROLL, Some(WPARAM((380 << 16) | 4)), None);
+            let mut bounds = windows::Win32::Foundation::RECT::default();
+            GetWindowRect(panel, &mut bounds)?;
+            for id in [265, 261, 262, 263, 264] {
+                let mut r = windows::Win32::Foundation::RECT::default();
+                GetWindowRect(GetDlgItem(Some(panel), id)?, &mut r)?;
+                assert!(r.top >= bounds.top && r.bottom <= bounds.bottom);
+                click(panel, id)?;
+            }
+
+            let h = panel::widgets::handles().next().context("未启用番茄钟")?;
+            assert_eq!(panel::widgets::pomodoro_action(), "开始专注");
+            tap(h, 90, 190);
+            assert_eq!(panel::widgets::pomodoro_action(), "暂停");
+            tap(h, 90, 190);
+            assert_eq!(panel::widgets::pomodoro_action(), "继续");
+            tap(h, 90, 190);
+            panel::widgets::expire_pomodoro();
+            SendMessageW(h, WM_TIMER, Some(WPARAM(1)), None);
+            assert_eq!(panel::widgets::pomodoro_action(), "开始休息");
+            tap(h, 90, 190);
+            panel::widgets::expire_pomodoro();
+            SendMessageW(h, WM_TIMER, Some(WPARAM(1)), None);
+            assert_eq!(panel::widgets::pomodoro_action(), "开始专注");
+            tap(h, 90, 190);
+            tap(h, 220, 190);
+            assert_eq!(panel::widgets::pomodoro_action(), "开始专注");
+            // 存档后停用，再通过场景恢复番茄钟与样式。
+            panel::scene(0, true)?;
+            click(panel, 265)?;
+            assert!(panel::widgets::slots()[5].is_none());
+            click(panel, 261)?;
+            panel::scene(0, false)?;
+            tap(panel::widgets::slots()[5].unwrap(), 90, 190);
+            assert_eq!(panel::widgets::pomodoro_action(), "暂停");
+        }
+        drop(host);
+        std::thread::spawn(move || -> Result<()> {
+            let _host = Host::launch(&paths)?;
+            assert!(panel::widgets::slots()[5].is_some());
+            assert_eq!(panel::widgets::pomodoro_action(), "开始专注");
+            let json: String = crate::db::Database::reader(&paths)?.query_row(
+                "SELECT value FROM settings WHERE key='plugin_pomodoro_style'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&json)?,
+                serde_json::json!({"size":1,"theme":1,"opacity":1,"corner":1})
+            );
+            Ok(())
+        })
+        .join()
+        .unwrap()
+    }
+
+    // 日历插件入口和独立设置均使用隔离库，换线程模拟重启。
+    #[test]
+    fn calendar_restart() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        fn tap(h: HWND, x: i32, y: i32) {
+            // 安全：测试仅向本线程创建的插件窗口同步发送客户区点击。
+            unsafe {
+                let mut r = windows::Win32::Foundation::RECT::default();
+                GetWindowRect(h, &mut r).unwrap();
+                let scale = |v: i32| v * (r.right - r.left) / 320;
+                SendMessageW(
+                    h,
+                    WM_LBUTTONUP,
+                    None,
+                    Some(LPARAM(((scale(y) << 16) | scale(x)) as isize)),
+                );
+            }
+        }
+        let root = tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let host = Host::launch(&paths)?;
+        host.show_panel()?;
+        let panel = panel::window().unwrap();
+        // 安全：只同步操作本线程测试窗口。
+        unsafe {
+            let click = |h, id| -> Result<()> {
+                let b = GetDlgItem(Some(h), id)?;
+                assert!(IsWindowVisible(b).as_bool());
+                SendMessageW(b, BM_CLICK, None, None);
+                Ok(())
+            };
+            click(panel, 230)?;
+            // 天气加入后原卡片不再位于页尾，滚动到目标行。
+            SendMessageW(panel, WM_VSCROLL, Some(WPARAM((304 << 16) | 4)), None);
+            let mut bounds = windows::Win32::Foundation::RECT::default();
+            GetWindowRect(panel, &mut bounds)?;
+            for id in [260, 256, 257, 258, 259] {
+                let mut r = windows::Win32::Foundation::RECT::default();
+                GetWindowRect(GetDlgItem(Some(panel), id)?, &mut r)?;
+                assert!(r.top >= bounds.top && r.bottom <= bounds.bottom);
+                click(panel, id)?;
+            }
+
+            let h = panel::widgets::handles().next().context("未启用日历")?;
+            tap(h, 280, 320);
+            tap(h, 160, 320);
+            // 存档后停用，再通过场景恢复日历与样式。
+            panel::scene(0, true)?;
+            click(panel, 260)?;
+            assert!(panel::widgets::slots()[4].is_none());
+            click(panel, 256)?;
+            panel::scene(0, false)?;
+            assert!(panel::widgets::slots()[4].is_some());
+        }
+        drop(host);
+        std::thread::spawn(move || -> Result<()> {
+            let _host = Host::launch(&paths)?;
+            assert!(panel::widgets::handles().next().is_some());
+            let json: String = crate::db::Database::reader(&paths)?.query_row(
+                "SELECT value FROM settings WHERE key='plugin_calendar_style'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&json)?,
+                serde_json::json!({"size":1,"theme":1,"opacity":1,"corner":1})
+            );
+            Ok(())
+        })
+        .join()
+        .unwrap()
+    }
+
+    // 真实插件按钮、编辑器和复选区均使用隔离库，换线程模拟重启。
+    #[test]
+    fn todo_restart() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        fn tap(h: HWND, x: i32, y: i32) {
+            // 安全：测试仅向本线程创建的插件窗口同步发送客户区点击。
+            unsafe {
+                let mut r = windows::Win32::Foundation::RECT::default();
+                GetWindowRect(h, &mut r).unwrap();
+                let scale = |v: i32| v * (r.right - r.left) / 320;
+                SendMessageW(
+                    h,
+                    WM_LBUTTONUP,
+                    None,
+                    Some(LPARAM(((scale(y) << 16) | scale(x)) as isize)),
+                );
+            }
+        }
+        let root = tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let host = Host::launch(&paths)?;
+        host.show_panel()?;
+        let panel = panel::window().unwrap();
+        // 安全：只同步操作本线程测试窗口。
+        unsafe {
+            let click = |h, id| -> Result<()> {
+                let b = GetDlgItem(Some(h), id)?;
+                assert!(IsWindowVisible(b).as_bool());
+                SendMessageW(b, BM_CLICK, None, None);
+                Ok(())
+            };
+            click(panel, 230)?;
+            // 天气加入后原卡片不再位于页尾，滚动到目标行。
+            SendMessageW(panel, WM_VSCROLL, Some(WPARAM((228 << 16) | 4)), None);
+            for id in [239, 252, 253, 254, 255] {
+                click(panel, id)?;
+            }
+            let h = panel::widgets::handles().next().context("未启用待办")?;
+            tap(h, 45, 205);
+            let d = GetWindow(h, GW_ENABLEDPOPUP).context("获取编辑器")?;
+            anyhow::ensure!(d != h, "待办编辑器未打开");
+            SetDlgItemTextW(d, 311, windows::core::w!("报告")).context("填写事项")?;
+            SetDlgItemTextW(d, 312, windows::core::w!("2024-02-29")).context("填写日期")?;
+            click(d, 1)?;
+            tap(h, 28, 63);
+        }
+        drop(host);
+        std::thread::spawn(move || -> Result<()> {
+            let _host = Host::launch(&paths)?;
+            let json: String = crate::db::Database::reader(&paths)?.query_row(
+                "SELECT value FROM settings WHERE key='plugin_todo_items'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&json)?,
+                serde_json::json!([{"title":"报告","due":"2024-02-29","done":true}])
+            );
+            let h = panel::widgets::slots()[3].context("重启后未恢复待办")?;
+            tap(h, 100, 63);
+            // 安全：同步读取隔离窗口的两个编辑框，关闭后验证反向勾选。
+            unsafe {
+                let d = GetWindow(h, GW_ENABLEDPOPUP)?;
+                for (id, expected) in [(311, "报告"), (312, "2024-02-29")] {
+                    let mut buf = [0; 32];
+                    let n = GetWindowTextW(GetDlgItem(Some(d), id)?, &mut buf);
+                    assert_eq!(String::from_utf16(&buf[..n as usize])?, expected);
+                }
+                SendMessageW(d, WM_CLOSE, None, None);
+            }
+            tap(h, 28, 63);
+            let raw: String = crate::db::Database::reader(&paths)?.query_row(
+                "SELECT value FROM settings WHERE key='plugin_todo_items'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&raw)?[0]["done"],
+                false
+            );
+            Ok(())
+        })
+        .join()
+        .unwrap()
+    }
+
+    // 通过插件中心启用，在桌面编辑多行内容，退出后用同一隔离库重新打开。
+    #[test]
+    fn sticky_note_restart() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let root = tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let host = Host::launch(&paths)?;
+        host.show_panel()?;
+        let panel = panel::window().unwrap();
+        let open = || -> Result<HWND> {
+            let note = panel::widgets::handles().next().context("未启用便签")?;
+            // 安全：仅向本线程的隔离便签发送点击消息。
+            unsafe {
+                SendMessageW(note, WM_LBUTTONUP, None, Some(LPARAM(100 << 16)));
+                Ok(GetDlgItem(Some(GetWindow(note, GW_ENABLEDPOPUP)?), 301)?)
+            }
+        };
+        let sample = windows::core::w!("明天 & 今天\r\n第二行 📝");
+        // 安全：控件与字符串在同步调用期间有效。
+        unsafe {
+            SendMessageW(GetDlgItem(Some(panel), 230)?, BM_CLICK, None, None);
+            // 定位第三张便签卡片，后续新增插件不影响其可见位置。
+            SendMessageW(panel, WM_VSCROLL, Some(WPARAM((152 << 16) | 4)), None);
+            let mut bounds = windows::Win32::Foundation::RECT::default();
+            GetWindowRect(panel, &mut bounds)?;
+            for id in [238, 248, 249, 250, 251] {
+                let button = GetDlgItem(Some(panel), id)?;
+                let mut r = windows::Win32::Foundation::RECT::default();
+                GetWindowRect(button, &mut r)?;
+                assert!(
+                    IsWindowVisible(button).as_bool()
+                        && r.top >= bounds.top
+                        && r.bottom <= bounds.bottom
+                );
+                SendMessageW(GetDlgItem(Some(panel), id)?, BM_CLICK, None, None);
+            }
+            let editor = open()?;
+            SendMessageW(editor, WM_CHAR, Some(WPARAM(65)), None);
+            // 等待系统实际投递防抖消息，在编辑框仍打开时核对数据库。
+            let dialog = GetParent(editor)?;
+            let mut msg = MSG::default();
+            let start = std::time::Instant::now();
+            while !PeekMessageW(&mut msg, Some(dialog), WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
+                assert!(start.elapsed().as_secs() < 3);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            DispatchMessageW(&msg);
+            let saved: String = crate::db::Database::reader(&paths)?.query_row(
+                "SELECT value FROM settings WHERE key='plugin_note_text'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(saved, "A");
+            SendMessageW(
+                editor,
+                windows::Win32::UI::Controls::EM_SETSEL,
+                Some(WPARAM(0)),
+                Some(LPARAM(-1)),
+            );
+            SendMessageW(
+                editor,
+                windows::Win32::UI::Controls::EM_REPLACESEL,
+                None,
+                Some(LPARAM(sample.0 as isize)),
+            );
+        }
+        drop(host);
+        std::thread::spawn(move || -> Result<()> {
+            let _host = Host::launch(&paths)?;
+            let mut buf = [0; 128];
+            // 安全：缓冲区仅用于同步读取本线程编辑框。
+            let n = unsafe { GetWindowTextW(open()?, &mut buf) };
+            assert_eq!(
+                String::from_utf16_lossy(&buf[..n as usize]),
+                "明天 & 今天\r\n第二行 📝"
+            );
+            Ok(())
+        })
+        .join()
+        .unwrap()
+    }
+
+    #[test]
     fn polish_plugin_center() -> Result<()> {
         let root = tempdir()?;
         let paths = Paths::sandbox(root.path())?;
@@ -4622,12 +5676,46 @@ mod tests {
         // 安全：只点击此 STA 拥有的原生按钮，核对切页、启停和配置。
         unsafe {
             use windows::Win32::UI::WindowsAndMessaging::*;
-            for id in [230, 231, 232] {
+            // 未启用时先改时钟外观，启用后单独切换监控的全部尺寸。
+            for id in [230, 241, 242, 243, 231, 232, 244, 244, 244, 244] {
                 let button = GetDlgItem(Some(hwnd), id)?;
                 assert!(IsWindowVisible(button).as_bool());
                 SendMessageW(button, BM_CLICK, None, None);
+                if id == 243 {
+                    assert!(panel::widgets::occupied().is_empty());
+                    // 安全：向隔离面板同步请求背景，仅读取测试位图并在释放前恢复 DC。
+                    use windows::Win32::Graphics::Gdi::*;
+                    let mut r = windows::Win32::Foundation::RECT::default();
+                    GetClientRect(hwnd, &mut r)?;
+                    let dc = CreateCompatibleDC(None);
+                    let bitmap = CreateBitmap(r.right, r.bottom, 1, 32, None);
+                    let old = SelectObject(dc, bitmap.into());
+                    SendMessageW(hwnd, WM_ERASEBKGND, Some(WPARAM(dc.0 as usize)), None);
+                    // 两张卡片的预览中心都应区别于卡片底色。
+                    let samples = [118, 194].map(|y| {
+                        let mut pos = windows::Win32::Foundation::RECT {
+                            left: 168,
+                            top: y,
+                            right: 129,
+                            bottom: y,
+                        };
+                        let _ = MapDialogRect(hwnd, &mut pos);
+                        (
+                            GetPixel(dc, pos.left, pos.top),
+                            GetPixel(dc, pos.right, pos.bottom),
+                        )
+                    });
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(bitmap.into());
+                    let _ = DeleteDC(dc);
+                    for (preview, card) in samples {
+                        assert_ne!(preview, card);
+                    }
+                }
             }
             assert_eq!(count(&paths, true)?, 2);
+            let sizes = panel::widgets::occupied();
+            assert!(sizes[1].width() > sizes[0].width());
             // 使用相同隔离目录重启，检查实际窗口恢复和桌面避让。
             drop(host);
             assert!(panel::widgets::occupied().is_empty());
@@ -4640,6 +5728,7 @@ mod tests {
                 let restarted = Host::launch(&paths)?;
                 let rects = panel::widgets::occupied();
                 assert_eq!(rects.len(), 2);
+                assert!(rects[1].width() > rects[0].width());
                 assert_eq!(rects[0].overlap(&rects[1]), 0);
                 restarted.show_panel()?;
                 let hwnd = panel::window().unwrap();
@@ -4652,9 +5741,24 @@ mod tests {
                     assert!(rects.iter().all(|r| r.overlap(&bounds) == 0));
                 }
                 SendDlgItemMessageW(hwnd, 230, BM_CLICK, WPARAM(0), LPARAM(0));
-                for id in [231, 232] {
+                for (id, expected) in [
+                    (241, "浅色"),
+                    (242, "40%"),
+                    (243, "32"),
+                    (244, "大"),
+                    (245, "跟随"),
+                ] {
+                    let mut text = [0u16; 64];
+                    let n = GetWindowTextW(GetDlgItem(Some(hwnd), id)?, &mut text);
+                    assert!(String::from_utf16_lossy(&text[..n as usize]).ends_with(expected));
+                }
+                // 我的插件筛选后仅监控保留设置按钮。
+                for id in [235, 231] {
                     SendDlgItemMessageW(hwnd, id, BM_CLICK, WPARAM(0), LPARAM(0));
                 }
+                assert!(!IsWindowVisible(GetDlgItem(Some(hwnd), 240)?).as_bool());
+                assert!(IsWindowVisible(GetDlgItem(Some(hwnd), 244)?).as_bool());
+                SendDlgItemMessageW(hwnd, 232, BM_CLICK, WPARAM(0), LPARAM(0));
                 assert_eq!(count(&paths, false)?, 2);
             }
             Ok(())
@@ -4681,6 +5785,100 @@ mod tests {
         let second = box_bounds(&b.boxes[1].layout).unwrap().0;
         assert_eq!(first.overlap(&second), 0);
         Ok(())
+    }
+
+    #[test]
+    fn desktop_scene_native() -> Result<()> {
+        let root = tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let host = Host::launch(&paths)?;
+        host.show_panel()?;
+        let h = panel::window().unwrap();
+        // 安全：仅向当前线程的沙盒设置窗发送按钮命令。
+        let click = |id| unsafe { SendMessageW(h, WM_COMMAND, Some(WPARAM(id)), Some(LPARAM(0))) };
+        click(231);
+        click(240);
+        click(242);
+        click(160);
+        let original = store::load(&paths)?.base;
+        click(231);
+        click(240);
+        click(242);
+        APP.with_borrow_mut(|s| {
+            let b = &mut s.as_mut().unwrap().base;
+            b.appearance.opacity = 17;
+            b.appearance.border_opacity = 11;
+            b.appearance.tile_opacity = 23;
+            b.resident = false;
+            b.boxes[0].hidden = true;
+        });
+        click(161);
+        click(163);
+        let restored = store::load(&paths)?.base;
+        assert_eq!(restored.appearance, original.appearance);
+        assert_eq!(restored.resident, original.resident);
+        assert_eq!(restored.boxes, original.boxes);
+        assert_eq!(panel::widgets::handles().count(), 1);
+        drop(host);
+        // 每次启动使用独立窗口线程，复用沙盒数据库。
+        let dir = root.path().to_owned();
+        std::thread::spawn(move || -> Result<()> {
+            let paths = Paths::sandbox(&dir)?;
+            // 重启后不打开设置，经控制窗派发场景快捷键。
+            let host = Host::launch(&paths)?;
+            let press = |slot| {
+                let id = APP.with_borrow(|s| {
+                    s.as_ref()
+                        .unwrap()
+                        .hotkeys
+                        .id(HotkeyAction::Scene(slot))
+                        .unwrap()
+                });
+                host.send(CONTROL, WM_HOTKEY, WPARAM(id as usize), LPARAM(0));
+            };
+            assert_eq!(panel::widgets::handles().count(), 1);
+            // 再记录到第三档，核对重启后组件的实际尺寸与透明度。
+            panel::scene(2, true)?;
+            let third = store::load(&paths)?.base;
+            assert_eq!(third.scenes[2], restored.scenes[0]);
+            press(1);
+            assert_eq!(panel::widgets::handles().count(), 0);
+            let second = store::load(&paths)?.base;
+            assert!(second.boxes[0].hidden);
+            assert_eq!(second.appearance.opacity, 17);
+            assert!(!second.resident);
+            press(2);
+            assert_eq!(store::load(&paths)?.base, third);
+            press(0);
+            assert_eq!(store::load(&paths)?.base, third);
+            assert_eq!(panel::widgets::handles().count(), 1);
+            drop(host);
+            Ok(())
+        })
+        .join()
+        .unwrap()?;
+        let dir = root.path().to_owned();
+        std::thread::spawn(move || -> Result<()> {
+            let paths = Paths::sandbox(&dir)?;
+            // 模拟只有布局映射、无场景扩展键的旧数据库。
+            crate::db::delta::write(&paths, |tx| {
+                tx.execute("DELETE FROM settings WHERE key='desktop_scenes'", [])?;
+                Ok(())
+            })?;
+            let mut legacy = store::load(&paths)?.base;
+            assert!(legacy.scenes.iter().all(Option::is_none));
+            legacy.boxes[0].layout.x += 42;
+            store::save(&paths, &legacy)?;
+            let _host = Host::launch(&paths)?;
+            panel::scene(1, false)?;
+            let old = store::load(&paths)?.base;
+            assert_eq!(old.boxes, original.boxes);
+            assert_eq!(old.appearance, original.appearance);
+            assert_eq!(panel::widgets::handles().count(), 1);
+            Ok(())
+        })
+        .join()
+        .unwrap()
     }
 
     #[test]

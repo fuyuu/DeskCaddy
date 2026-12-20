@@ -202,12 +202,49 @@ impl<'a> Grid<'a> {
     }
 }
 
+/// 悬停仅影响绘制，不改变网格命中、缓存尺寸或拖放位置。
+#[derive(Default)]
+pub(crate) struct Zoom {
+    index: Option<usize>,
+    start: Option<std::time::Instant>,
+    from: f32,
+    target: f32,
+}
+
+impl Zoom {
+    /// 同格反向从当前比例继续，换格或滚动时不沿用上一项的缩放。
+    pub fn change(&mut self, next: Option<usize>, now: std::time::Instant, animate: bool) {
+        let index = next.or(self.index);
+        self.from = index.map_or(0., |i| self.amount(i, now));
+        self.index = index;
+        self.target = if next.is_some() { 1. } else { 0. };
+        self.start = (animate && self.from != self.target).then_some(now);
+    }
+
+    pub fn running(&self, now: std::time::Instant) -> bool {
+        self.start
+            .is_some_and(|t| now.saturating_duration_since(t).as_millis() < 110)
+    }
+
+    pub fn amount(&self, index: usize, now: std::time::Instant) -> f32 {
+        if self.index != Some(index) {
+            return 0.;
+        }
+        let Some(start) = self.start else {
+            return self.target;
+        };
+        let t = (now.saturating_duration_since(start).as_secs_f32() / 0.110).min(1.);
+        self.from + (self.target - self.from) * t * t * (3. - 2. * t)
+    }
+}
+
 /// 每盒的滚动与悬停只在本次会话有效，保留高精度滚轮不足一个刻度的余量。
 #[derive(Default)]
 pub(crate) struct GridState {
     scroll: i32,
     remainder: i32,
     pub hovered: Option<usize>,
+    pub zoom: Zoom,
     pub header_hot: bool,
 }
 
@@ -592,4 +629,25 @@ mod tests {
         }
         assert!(Grid::new(330, 36, 96, 100, 180).visible().is_empty());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn motion_hover_reverse() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let mid = now + Duration::from_millis(55);
+    let end = mid + Duration::from_millis(110);
+    let mut zoom = Zoom::default();
+    zoom.change(Some(2), now, true);
+    assert_eq!(zoom.amount(2, now), 0.);
+    let value = zoom.amount(2, mid);
+    assert!(value > 0. && value < 1.);
+    zoom.change(None, mid, true);
+    assert_eq!(zoom.amount(2, mid), value);
+    assert_eq!(zoom.amount(2, end), 0.);
+    zoom.change(Some(3), end, false);
+    assert_eq!(zoom.amount(3, end), 1.);
+    assert_eq!(zoom.amount(2, end), 0.);
+    assert!(!zoom.running(end));
 }

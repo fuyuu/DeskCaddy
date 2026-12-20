@@ -7,3 +7,4 @@ pub mod fold;
 pub mod grid;
 pub(crate) mod recovery;
 pub mod scene;
+pub(crate) mod wallpaper;

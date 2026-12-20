@@ -32,6 +32,7 @@ const CMD_APPEARANCE: usize = 6;
 const CMD_RESTORE_ALL: usize = 7;
 const CMD_RECOVER: usize = 8;
 const CMD_PANEL: usize = 9;
+const CMD_LAYOUT_LOCK: usize = 10;
 
 /// `TPM_NOACTIVATE`（0x0010）：菜单显示时不激活窗口，避免抢走当前应用焦点。
 ///
@@ -51,6 +52,10 @@ pub enum Command {
     Recover,
     /// 切换桌面常驻。
     ToggleResident,
+    /// 只切换全局布局锁，保留每个盒子的独立锁。
+    ToggleLayoutLock,
+    /// 按稳定序号恢复布局，不执行文件还原。
+    LayoutHistory(i64),
     /// 解除手势隐藏；常驻关闭时改为临时前置。
     ShowAll,
     /// 收回临时前置。
@@ -112,6 +117,11 @@ impl Tray {
             return;
         }
         self.notice = text.to_owned();
+        self.event(text);
+    }
+
+    /// 每次计时结束都是独立事件，不与持续状态一起去重。
+    pub fn event(&self, text: &str) {
         if text.is_empty() || !self.added {
             return;
         }
@@ -147,6 +157,16 @@ impl Tray {
     ///
     /// `resident` 决定常驻项是否打勾，`summoning` 决定是否显示收回入口。
     pub fn popup(&self, resident: bool, summoning: bool) -> Option<Command> {
+        self.popup_with_lock(resident, summoning, false, &[])
+    }
+
+    pub(super) fn popup_with_lock(
+        &self,
+        resident: bool,
+        summoning: bool,
+        locked: bool,
+        history: &[(i64, String)],
+    ) -> Option<Command> {
         // SAFETY: 菜单句柄在本函数内创建并销毁；窗口句柄由宿主提供且有效。
         unsafe {
             let menu = CreatePopupMenu().ok()?;
@@ -160,6 +180,32 @@ impl Tray {
                 MF_STRING | MF_UNCHECKED
             };
             let _ = AppendMenuW(menu, state, CMD_RESIDENT, w!("桌面常驻"));
+            let check = if locked { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | check,
+                CMD_LAYOUT_LOCK,
+                w!("锁定全部桌面组件"),
+            );
+            // 子菜单由父菜单统一销毁，序号只在本次弹出期间映射到稳定记录。
+            use windows::Win32::UI::WindowsAndMessaging::{MF_GRAYED, MF_POPUP};
+            if history.is_empty() {
+                let _ = AppendMenuW(menu, MF_GRAYED, 100, w!("撤销布局（暂无可用记录）"));
+            } else {
+                let _ = AppendMenuW(menu, MF_STRING, 100, w!("撤销上次布局更改"));
+                if let Ok(sub) = CreatePopupMenu() {
+                    for (n, (_, stamp)) in history.iter().enumerate() {
+                        let title =
+                            windows::core::HSTRING::from(format!("{} 步前  {}", n + 1, stamp));
+                        let _ = AppendMenuW(sub, MF_STRING, 100 + n, PCWSTR(title.as_ptr()));
+                    }
+                    if AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("布局历史（仅恢复布局）"))
+                        .is_err()
+                    {
+                        let _ = DestroyMenu(sub);
+                    }
+                }
+            }
             let _ = AppendMenuW(menu, MF_STRING, CMD_APPEARANCE, w!("外观、快捷键与备份…"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW_ALL, w!("显示全部"));
             if summoning {
@@ -184,11 +230,15 @@ impl Tray {
             );
             let _ = DestroyMenu(menu);
             match picked.0 as usize {
+                n if n >= 100 => history
+                    .get(n - 100)
+                    .map(|entry| Command::LayoutHistory(entry.0)),
                 CMD_PANEL => Some(Command::Panel),
                 CMD_NEW => Some(Command::NewBox),
                 CMD_RESTORE_ALL => Some(Command::RestoreAll),
                 CMD_RECOVER => Some(Command::Recover),
                 CMD_RESIDENT => Some(Command::ToggleResident),
+                CMD_LAYOUT_LOCK => Some(Command::ToggleLayoutLock),
                 CMD_SHOW_ALL => Some(Command::ShowAll),
                 CMD_DISMISS => Some(Command::Dismiss),
                 CMD_APPEARANCE => Some(Command::Appearance),

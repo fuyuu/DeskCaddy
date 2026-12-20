@@ -293,6 +293,14 @@ pub(super) fn refresh() {
     unsafe {
         let search = APP.with_borrow(|s| s.as_ref().is_some_and(|a| a.base.search_on_summon));
         SendDlgItemMessageW(h, 189, BM_SETCHECK, WPARAM(search as usize), LPARAM(0));
+        // 托盘与设置页读取同一全局状态，保存失败后也按实际值恢复勾选。
+        SendDlgItemMessageW(
+            h,
+            237,
+            BM_SETCHECK,
+            WPARAM(super::layout_locked() as usize),
+            LPARAM(0),
+        );
         let _ = SetDlgItemTextW(h, 118, &HSTRING::from(super::configured_hotkey()));
         for id in [163, 164, 165, 180, 181, 182, 183, 214, 215, 216, 175, 177] {
             let enabled = match id {
@@ -491,6 +499,7 @@ fn action(h: HWND, cmd: usize) {
                 message(h, &e.to_string());
             }
         }
+        237 => super::handle_command(super::Command::ToggleLayoutLock),
         189 => {
             if let Err(e) = change(h, cmd) {
                 refresh();
@@ -513,12 +522,29 @@ fn action(h: HWND, cmd: usize) {
             widgets::MINE.set(cmd == 235);
             page::go(h, 0);
         }
-        231 | 232 => {
-            if let Err(e) = widgets::toggle(cmd - 231) {
+        // 每张卡片的四个按钮只更新对应插件，停用时也可预设。
+        240..=259 | 261..=264 | 266..=269 | 271..=274 | 276..=279 | 281..=284 | 286..=289 | 291..=294 => {
+            if let Err(e) = widgets::configure(
+                cmd - 240
+                    - usize::from(cmd > 260)
+                    - usize::from(cmd > 265)
+                    - usize::from(cmd > 270)
+                    - usize::from(cmd > 275)
+                    - usize::from(cmd > 280)
+                    - usize::from(cmd > 285)
+                    - usize::from(cmd > 290),
+            ) {
                 message(h, &format!("插件设置失败。{e:#}"));
             }
             widgets::labels(h);
-            page::go(h, 0);
+            paint::invalidate(h);
+        }
+        231 | 232 | 238 | 239 | 260 | 265 | 270 | 275 | 280 | 285 | 290 | 295 => {
+            if let Err(e) = widgets::toggle(widgets::index(cmd as i32)) {
+                message(h, &format!("插件设置失败。{e:#}"));
+            }
+            widgets::labels(h);
+            page::go(h, page::OFFSET.get());
         }
         233 => {
             if let Some(id) = selected(h) {
@@ -894,11 +920,106 @@ fn navigate(h: HWND, tab: i32) {
     // 先准备好详情和搜索数据，再统一布局并重绘，避免显示旧盒的内容。
     page::go(h, 0);
 }
+/// 面板和全局快捷键共用同一提交入口，不改变文件索引、归档和磁吸组合。
+pub(super) fn scene(slot: usize, record: bool) -> Result<()> {
+    use anyhow::{Context, ensure};
+    ensure!(
+        !crate::win::drop_target::busy() && TRACK.get().is_none(),
+        "正在操作，请稍后切换"
+    );
+    widgets::flush_note()?;
+    super::finish_all_folds();
+    let items = APP.with_borrow_mut(|s| -> Result<_> {
+        let a = s.as_mut().context("应用不可用")?;
+        ensure!(!a.read_only, "配置只读");
+        ensure!(!a.session.summoning(), "请先结束临时唤出");
+        let mut next = a.base.clone();
+        let mut items = None;
+        let style = &mut next.appearance;
+        if record {
+            let boxes = next.boxes.iter().filter(|b| !b.archived);
+            next.layouts[slot] = Some(
+                boxes
+                    .clone()
+                    .map(|b| (b.id.clone(), b.layout.clone()))
+                    .collect(),
+            );
+            next.scenes[slot] = Some(crate::model::DesktopScene {
+                opacity: [style.opacity, style.border_opacity, style.tile_opacity],
+                hidden: boxes.map(|b| (b.id.clone(), b.hidden)).collect(),
+                resident: next.resident,
+                positions: next.magnets.positions.clone(),
+                widgets: std::array::from_fn(widgets::capture),
+            });
+        } else {
+            let saved = next.layouts[slot].as_ref().context("该档位尚未记录")?;
+            let extra = next.scenes[slot].as_ref();
+            for b in next.boxes.iter_mut().filter(|b| !b.archived) {
+                if let Some(l) = saved.get(&b.id) {
+                    b.layout = l.clone();
+                    if let Some(hidden) = extra.and_then(|x| x.hidden.get(&b.id)) {
+                        b.hidden = *hidden;
+                    }
+                }
+            }
+            if let Some(x) = extra {
+                ensure!(x.opacity.iter().all(|v| *v <= 100), "场景透明度无效");
+                [style.opacity, style.border_opacity, style.tile_opacity] = x.opacity;
+                next.resident = x.resident;
+                next.magnets.positions = x.positions.clone();
+                items = Some(x.widgets.clone());
+            }
+        }
+        crate::store::save_with_records(&a.paths, &a.base, &next, |tx| {
+            if let Some(v) = &items {
+                widgets::persist_scene(tx, v)?;
+            }
+            Ok(())
+        })?;
+        if !record {
+            a.auto_hidden.clear();
+            if let Some(p) = a.preview.as_mut() {
+                p.opacity = next.appearance.opacity;
+                p.border_opacity = next.appearance.border_opacity;
+                p.tile_opacity = next.appearance.tile_opacity;
+            }
+        }
+        a.base = next;
+        Ok(items)
+    })?;
+    if !record {
+        super::refresh_styles();
+        super::update_layers(true);
+        if let Some(v) = items {
+            widgets::apply_scene(&v).context("场景已保存，组件刷新失败")?;
+        }
+    }
+    refresh();
+    if let Some(h) = window() {
+        widgets::labels(h);
+    }
+    Ok(())
+}
+
 /// 布局、归档与新建都先写入配置副本，保存失败不发布改动。
 fn change(h: HWND, cmd: usize) -> Result<()> {
     use crate::model::Kind;
     use anyhow::{Context, ensure};
     ensure!(!crate::win::drop_target::busy(), "正在移入，请稍后操作");
+    if (160..=165).contains(&cmd) {
+        let slot = (cmd - 160) % 3;
+        let record = cmd < 163;
+        scene(slot, record)?;
+        message(
+            h,
+            &format!(
+                "已{}场景 {}",
+                if record { "记录" } else { "切换到" },
+                slot + 1
+            ),
+        );
+        return Ok(());
+    }
     let selection = if cmd == 177 {
         archived_selection(h)
     } else {
@@ -939,30 +1060,6 @@ fn change(h: HWND, cmd: usize) -> Result<()> {
                 next.search_on_summon = !next.search_on_summon;
                 text = "已更新热键唤出方式".into();
             }
-            160..=162 => {
-                next.layouts[cmd - 160] = Some(
-                    next.boxes
-                        .iter()
-                        .filter(|b| !b.archived)
-                        .map(|b| (b.id.clone(), b.layout.clone()))
-                        .collect(),
-                );
-                text = format!("已记录布局 {}", cmd - 159);
-            }
-            163..=165 => {
-                ensure!(!a.session.summoning(), "请先结束临时唤出");
-                let saved = next.layouts[cmd - 163].as_ref().context("该档位尚未记录")?;
-                let mut count = 0;
-                for b in &mut next.boxes {
-                    if !b.archived
-                        && let Some(l) = saved.get(&b.id)
-                    {
-                        b.layout = l.clone();
-                        count += 1;
-                    }
-                }
-                text = format!("已恢复 {count} 个收纳盒的位置和尺寸");
-            }
             175 | 177 => {
                 let b = next
                     .box_mut(selection.as_deref().context("请先选择收纳盒")?)
@@ -985,7 +1082,7 @@ fn change(h: HWND, cmd: usize) -> Result<()> {
         super::open_box_window(id)?;
         super::refresh_styles();
     }
-    super::update_layers(matches!(cmd, 163..=165));
+    super::update_layers(false);
     refresh();
     if created.is_some() || cmd == 177 {
         let id = created.or(selection);

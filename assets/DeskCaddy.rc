@@ -44,6 +44,7 @@ BEGIN
     CONTROL "", 187, "ListBox", 0x00210101, 134, 103, 319, 89
     CONTROL "打开", 188, "Button", 0x0001000B, 385, 201, 69, 18
     CONTROL "热键唤出时打开搜索", 189, "Button", 0x00010003, 134, 547, 290, 11
+    CONTROL "锁定全部桌面组件", 237, "Button", 0x00010003, 340, 205, 116, 12
     CONTROL "新建收纳盒", 173, "Button", 0x0001000B, 7, 190, 98, 20
     CONTROL "插件", 230, "Button", 0x0001000B, 6, 218, 24, 28
     CONTROL "归档", 170, "Button", 0x0001000B, 31, 218, 24, 28
@@ -52,8 +53,72 @@ BEGIN
     CONTROL "插件大厅", 234, "Button", 0x0001000B, 124, 62, 46, 17
     CONTROL "我的插件", 235, "Button", 0x0001000B, 174, 62, 58, 17
     CONTROL "去插件大厅看看", 236, "Button", 0x0001000B, 258, 154, 74, 18
+    CONTROL "尺寸", 240, "Button", 0x0001000B, 212, 126, 46, 17
+    CONTROL "主题", 241, "Button", 0x0001000B, 262, 126, 59, 17
+    CONTROL "背景", 242, "Button", 0x0001000B, 325, 126, 67, 17
+    CONTROL "圆角", 243, "Button", 0x0001000B, 396, 126, 55, 17
+    CONTROL "尺寸", 244, "Button", 0x0001000B, 212, 202, 46, 17
+    CONTROL "主题", 245, "Button", 0x0001000B, 262, 202, 59, 17
+    CONTROL "背景", 246, "Button", 0x0001000B, 325, 202, 67, 17
+    CONTROL "圆角", 247, "Button", 0x0001000B, 396, 202, 55, 17
     CONTROL "启用", 231, "Button", 0x0001000B, 397, 105, 54, 18
     CONTROL "启用", 232, "Button", 0x0001000B, 397, 171, 54, 18
+    CONTROL "启用", 238, "Button", 0x0001000B, 397, 246, 54, 18
+    CONTROL "尺寸", 248, "Button", 0x0001000B, 212, 278, 46, 17
+    CONTROL "主题", 249, "Button", 0x0001000B, 262, 278, 59, 17
+    CONTROL "背景", 250, "Button", 0x0001000B, 325, 278, 67, 17
+    CONTROL "圆角", 251, "Button", 0x0001000B, 396, 278, 55, 17
+    CONTROL "启用", 239, "Button", 0x0001000B, 397, 322, 54, 18
+    CONTROL "尺寸", 252, "Button", 0x0001000B, 212, 354, 46, 17
+    CONTROL "主题", 253, "Button", 0x0001000B, 262, 354, 59, 17
+    CONTROL "背景", 254, "Button", 0x0001000B, 325, 354, 67, 17
+    CONTROL "圆角", 255, "Button", 0x0001000B, 396, 354, 55, 17
+    CONTROL "启用", 260, "Button", 0x0001000B, 397, 398, 54, 18
+    CONTROL "尺寸", 256, "Button", 0x0001000B, 212, 430, 46, 17
+    CONTROL "主题", 257, "Button", 0x0001000B, 262, 430, 59, 17
+    CONTROL "背景", 258, "Button", 0x0001000B, 325, 430, 67, 17
+    CONTROL "圆角", 259, "Button", 0x0001000B, 396, 430, 55, 17
+    CONTROL "启用", 270, "Button", 0x0001000B, 397, 550, 54, 18
+    CONTROL "尺寸", 266, "Button", 0x0001000B, 212, 582, 46, 17
+    CONTROL "主题", 267, "Button", 0x0001000B, 262, 582, 59, 17
+    CONTROL "背景", 268, "Button", 0x0001000B, 325, 582, 67, 17
+    CONTROL "圆角", 269, "Button", 0x0001000B, 396, 582, 55, 17
+    CONTROL "尺寸", 248, "Button", 0x0001000B, 212, 283, 46, 17
+    CONTROL "主题", 249, "Button", 0x0001000B, 262, 283, 59, 17
+    CONTROL "背景", 250, "Button", 0x0001000B, 325, 283, 67, 17
+    CONTROL "圆角", 251, "Button", 0x0001000B, 396, 283, 55, 17
+    CONTROL "启用", 285, "Button", 0x0001000B, 397, 778, 54, 18
+    CONTROL "尺寸", 281, "Button", 0x0001000B, 212, 810, 46, 17
+    CONTROL "主题", 282, "Button", 0x0001000B, 262, 810, 59, 17
+    CONTROL "背景", 283, "Button", 0x0001000B, 325, 810, 67, 17
+    CONTROL "圆角", 284, "Button", 0x0001000B, 396, 810, 55, 17
+    CONTROL "启用", 290, "Button", 0x0001000B, 397, 854, 54, 18
+    CONTROL "尺寸", 286, "Button", 0x0001000B, 212, 886, 46, 17
+    CONTROL "主题", 287, "Button", 0x0001000B, 262, 886, 59, 17
+    CONTROL "背景", 288, "Button", 0x0001000B, 325, 886, 67, 17
+    CONTROL "圆角", 289, "Button", 0x0001000B, 396, 886, 55, 17
+    CONTROL "启用", 295, "Button", 0x0001000B, 397, 930, 54, 18
+    CONTROL "尺寸", 291, "Button", 0x0001000B, 212, 962, 46, 17
+    CONTROL "主题", 292, "Button", 0x0001000B, 262, 962, 59, 17
+    CONTROL "背景", 293, "Button", 0x0001000B, 325, 962, 67, 17
+    CONTROL "圆角", 294, "Button", 0x0001000B, 396, 962, 55, 17
+    CONTROL "还原本盒", 233, "Button", 0x0001000B, 284, 106, 69, 15
+    CONTROL "微圆", 211, "Button", 0x0001000B, 281, 309, 59, 16
+    CONTROL "启用", 280, "Button", 0x0001000B, 397, 702, 54, 18
+    CONTROL "尺寸", 276, "Button", 0x0001000B, 212, 734, 46, 17
+    CONTROL "主题", 277, "Button", 0x0001000B, 262, 734, 59, 17
+    CONTROL "背景", 278, "Button", 0x0001000B, 325, 734, 67, 17
+    CONTROL "圆角", 279, "Button", 0x0001000B, 396, 734, 55, 17
+    CONTROL "启用", 275, "Button", 0x0001000B, 397, 626, 54, 18
+    CONTROL "尺寸", 271, "Button", 0x0001000B, 212, 658, 46, 17
+    CONTROL "主题", 272, "Button", 0x0001000B, 262, 658, 59, 17
+    CONTROL "背景", 273, "Button", 0x0001000B, 325, 658, 67, 17
+    CONTROL "圆角", 274, "Button", 0x0001000B, 396, 658, 55, 17
+    CONTROL "启用", 265, "Button", 0x0001000B, 397, 474, 54, 18
+    CONTROL "尺寸", 261, "Button", 0x0001000B, 212, 506, 46, 17
+    CONTROL "主题", 262, "Button", 0x0001000B, 262, 506, 59, 17
+    CONTROL "背景", 263, "Button", 0x0001000B, 325, 506, 67, 17
+    CONTROL "圆角", 264, "Button", 0x0001000B, 396, 506, 55, 17
     CONTROL "还原本盒", 233, "Button", 0x0001000B, 279, 106, 69, 15
     CONTROL "编辑页跟随透明度", 136, "Button", 0x0001000B, 431, 131, 26, 14
     CONTROL "恢复默认", 137, "Button", 0x0001000B, 407, 146, 50, 13
@@ -101,6 +166,13 @@ BEGIN
 END
 
 // 内置小组件是无激活的桌面工具窗，独立于控制面板。
+107 DIALOGEX 0,0,160,100
+STYLE 0x80000040
+EXSTYLE 0x00000080
+FONT 11, "Microsoft YaHei UI"
+BEGIN
+    EDITTEXT 301,0,0,160,100,0x50211044
+END
 106 DIALOGEX 0,0,112,42
 STYLE 0x80000040
 EXSTYLE 0x08080080
@@ -126,4 +198,48 @@ FONT 10, "Microsoft YaHei UI"
 BEGIN
     CONTROL "", 226, "Edit", 0x00010080, 10, 9, 87, 12
     CONTROL "确认", 227, "Button", 0x0001000B, 106, 7, 33, 15
+END
+
+108 DIALOGEX 0,0,220,104
+STYLE 0x80C808C0
+CAPTION "待办清单"
+FONT 10, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "事项", -1, 10, 11, 40, 14
+    EDITTEXT 311, 50, 8, 160, 16, 0x00810080
+    LTEXT "提醒日", -1, 10, 35, 40, 14
+    EDITTEXT 312, 50, 32, 160, 16, 0x00810080
+    LTEXT "YYYY-MM-DD，留空则不提醒", -1, 50, 51, 164, 14
+    PUSHBUTTON "删除", 313, 10, 76, 44, 18
+    DEFPUSHBUTTON "保存", 1, 112, 76, 46, 18
+    PUSHBUTTON "取消", 2, 164, 76, 46, 18
+END
+
+109 DIALOGEX 0,0,248,142
+STYLE 0x80C808C0
+CAPTION "剪贴板历史"
+FONT 10, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "仅本机内存，最多 20 条。复制敏感信息前请暂停。", -1, 8, 6, 232, 14
+    EDITTEXT 321, 8, 23, 232, 66, 0x00A10844
+    PUSHBUTTON "上一条", 322, 8, 94, 48, 18
+    LTEXT "", 323, 65, 97, 110, 14
+    PUSHBUTTON "下一条", 324, 192, 94, 48, 18
+    PUSHBUTTON "开启记录", 325, 8, 117, 78, 18
+    PUSHBUTTON "清空历史", 326, 92, 117, 78, 18
+    PUSHBUTTON "关闭", 2, 184, 117, 56, 18
+END
+
+110 DIALOGEX 0,0,220,104
+STYLE 0x80C808C0
+CAPTION "编辑倒计时"
+FONT 10, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "名称", -1, 10, 11, 40, 14
+    EDITTEXT 331, 50, 8, 160, 16, 0x00810080
+    LTEXT "目标日", -1, 10, 35, 40, 14
+    EDITTEXT 332, 50, 32, 160, 16, 0x00810080
+    LTEXT "YYYY-MM-DD（本地日期）", -1, 50, 51, 164, 14
+    DEFPUSHBUTTON "保存", 1, 112, 76, 46, 18
+    PUSHBUTTON "取消", 2, 164, 76, 46, 18
 END

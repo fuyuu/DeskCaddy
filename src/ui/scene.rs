@@ -55,6 +55,7 @@ mod blur {
     #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
     struct Gaussian {
         source: IGraphicsEffectSource,
+        radius: f32,
     }
 
     impl IGraphicsEffectSource_Impl for Gaussian_Impl {}
@@ -87,7 +88,7 @@ mod blur {
         // D2D 属性依次为标准差、均衡优化及硬边界，防止边缘采样到透明黑。
         fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
             match index {
-                0 => PropertyValue::CreateSingle(12.0)?,
+                0 => PropertyValue::CreateSingle(self.radius)?,
                 1 | 2 => PropertyValue::CreateUInt32(1)?,
                 _ => return Err(E_INVALIDARG.into()),
             }
@@ -105,11 +106,11 @@ mod blur {
     }
 
     /// 首次切换到磨砂才创建画刷，之后仅切换这一层的可见性。
-    pub(super) fn attach(visual: &SpriteVisual) -> Result<()> {
+    pub(super) fn attach(visual: &SpriteVisual, radius: f32) -> Result<()> {
         let compositor = visual.Compositor()?;
         let name = HSTRING::from("Backdrop");
         let source = CompositionEffectSourceParameter::Create(&name)?.cast()?;
-        let effect: IGraphicsEffect = Gaussian { source }.into();
+        let effect: IGraphicsEffect = Gaussian { source, radius }.into();
         let brush = compositor.CreateEffectFactory(&effect)?.CreateBrush()?;
         // 取合成树中当前层后方的像素。在系统透明效果关闭时，HostBackdropBrush
         // 即使创建成功也可能只输出黑色。前景图标位于该层上方，不参与模糊。
@@ -188,6 +189,7 @@ pub struct Scene {
     radius_dip: f32,
     hwnd: HWND,
     blur_ready: bool,
+    blur_radius: f32,
     _tint: SpriteVisual,
     _tint_brush: CompositionColorBrush,
     _foreground: SpriteVisual,
@@ -240,6 +242,12 @@ impl Scene {
         } else {
             Backdrop::Clear
         };
+        // 仅在壁纸亮度跨档时重建高斯画刷，仍遵守磨砂开关和降级策略。
+        let radius = crate::ui::wallpaper::current(style).1;
+        if self.blur_radius != radius {
+            self.blur_radius = radius;
+            self.blur_ready = false;
+        }
         if let Err(err) = self.set_mode(mode) {
             if mode == Backdrop::Clear {
                 return Err(err);
@@ -283,7 +291,7 @@ impl Scene {
     #[cfg(test)]
     pub(crate) fn test_blur_brush(device: &Device) -> Result<()> {
         let visual = device.compositor().CreateSpriteVisual()?;
-        blur::attach(&visual)?;
+        blur::attach(&visual, 12.)?;
         Ok(())
     }
 
@@ -455,6 +463,7 @@ impl Scene {
             radius_dip,
             hwnd,
             blur_ready: false,
+            blur_radius: 12.,
             _tint: tint,
             _tint_brush: tint_brush,
             _foreground: foreground,
@@ -503,7 +512,7 @@ impl Scene {
     pub fn set_mode(&mut self, mode: Backdrop) -> Result<()> {
         if mode == Backdrop::Frosted && !self.blur_ready {
             enable_host_backdrop(self.hwnd)?;
-            blur::attach(&self.backdrop)?;
+            blur::attach(&self.backdrop, self.blur_radius)?;
             self.blur_ready = true;
         }
         self.backdrop
@@ -688,7 +697,7 @@ pub(crate) fn paint_grid(
     grid: &super::grid::Grid,
     items: &[crate::model::Item],
     mut icons: Option<&mut crate::win::icons::Icons>,
-    hovered: Option<usize>,
+    pointer: &super::grid::GridState,
     light: bool,
     tile_opacity: u8,
 ) -> Result<()> {
@@ -794,6 +803,7 @@ pub(crate) fn paint_grid(
         );
         // 位图创建失败也必须弹出裁剪区域，随后由宿主重建设备。
         let result = (|| -> Result<()> {
+            let now = std::time::Instant::now();
             for index in grid.visible() {
                 let (x, y) = grid.item_origin(index);
                 if y + grid.cell_h <= grid.header_height || y >= grid.height {
@@ -814,9 +824,17 @@ pub(crate) fn paint_grid(
                     ctx.FillRoundedRectangle(&tile, &tile_fill);
                     ctx.DrawRoundedRectangle(&tile, &edge, 0.8, None);
                 }
-                if hovered == Some(index) {
+                if pointer.hovered == Some(index) {
                     ctx.FillRoundedRectangle(&tile, &hover);
                 }
+                // 以图标中心放大至 108%，单边最多 3 DIP，保持底框和文字原位。
+                let extra = (grid.icon * 0.04).min(3.) * pointer.zoom.amount(index, now);
+                let dest = rect(
+                    left - extra,
+                    top - extra,
+                    dest.right + extra,
+                    dest.bottom + extra,
+                );
                 if let Some(pixels) = icons.as_deref_mut().and_then(|c| c.pixels(item, size)) {
                     // 安全：缓存只接纳 size×size 的预乘 BGRA，CreateBitmap 同步复制像素。
                     let bitmap = ctx.CreateBitmap(

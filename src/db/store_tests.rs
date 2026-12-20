@@ -173,3 +173,58 @@ fn db05_lock_and_commit_failure() -> Result<()> {
     assert_eq!(store::load(&p)?.base, old);
     Ok(())
 }
+
+#[test]
+fn layout_history_preserves_current_files() -> Result<()> {
+    let (_root, p) = sample()?;
+    let mut b = Base::default();
+    let id = b.boxes[0].id.clone();
+    let x = b.boxes[0].layout.x;
+    store::save(&p, &b)?;
+    b.boxes[0].layout.x += 42;
+    store::save(&p, &b)?;
+    let other = b.create_box("后建")?;
+    store::save(&p, &b)?;
+    b.remove_box(&id, None)?;
+    store::save(&p, &b)?;
+    let before = b.clone();
+    b.add_item(&other, "保留.url")?;
+    let file = store::item_path(&p, &b.box_by_id(&other).unwrap().items[0]);
+    fs::create_dir_all(file.parent().unwrap())?;
+    fs::write(&file, b"sample")?;
+    store::save_change(&p, &before, &b)?;
+    let history = super::history::list(&p)?;
+    assert_eq!(history.len(), 3);
+    let restored = super::history::restore(&p, &b, history[2].0)?;
+    assert_eq!(restored.box_by_id(&id).unwrap().layout.x, x);
+    assert_eq!(fs::read(&file)?, b"sample");
+    assert_eq!(store::load(&p)?.base, restored);
+    assert_eq!(
+        restored.box_by_id(&other).unwrap().items,
+        b.box_by_id(&other).unwrap().items
+    );
+    assert!(super::history::list(&p)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn layout_history_limit_and_rollback() -> Result<()> {
+    let (_root, p) = sample()?;
+    let mut b = Base::default();
+    store::save(&p, &b)?;
+    for _ in 0..22 {
+        b.boxes[0].layout.x += 1;
+        store::save(&p, &b)?;
+    }
+    let rows = super::history::list(&p)?;
+    assert_eq!(rows.len(), 20);
+    let mut failed = b.clone();
+    failed.boxes[0].layout.x += 1;
+    assert!(store::save_with_records(&p, &b, &failed, |_| anyhow::bail!("模拟失败")).is_err());
+    assert_eq!(rows, super::history::list(&p)?);
+    let previous = super::history::restore(&p, &b, rows[0].0)?;
+    assert_eq!(previous.boxes[0].layout.x, b.boxes[0].layout.x - 1);
+    assert_eq!(super::history::list(&p)?.len(), 19);
+    assert!(super::history::restore(&p, &previous, rows[0].0).is_err());
+    Ok(())
+}
