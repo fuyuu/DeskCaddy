@@ -1,6 +1,6 @@
 //! 详情页只保存当前可见的界面快照，所有写入先提交到常驻配置。
 use super::*;
-use crate::model::{BoxState, Kind, Target};
+use crate::model::{BoxState, Kind};
 use crate::win::drop_target;
 use anyhow::{Context, ensure};
 const VISIBLE: i32 = 4;
@@ -81,6 +81,18 @@ pub(super) fn sync(h: HWND) {
             }
         }
         let n = data.state.items.len();
+        let label = if data.state.kind == Kind::Mapped {
+            "解除映射"
+        } else {
+            "还原所选"
+        };
+        let _ = SetDlgItemTextW(h, 208, &HSTRING::from(label));
+        let all = if data.state.kind == Kind::Mapped {
+            "解除本盒映射"
+        } else {
+            "还原本盒"
+        };
+        let _ = SetDlgItemTextW(h, 233, &HSTRING::from(all));
         let fixed = data.state.fixed_grid;
         SendDlgItemMessageW(h, 132, TBM_SETPOS, WPARAM(1), LPARAM(data.icon as isize));
         // 固定格数的加减按钮到达边界时禁用，避免点击后看起来没有反应。
@@ -229,7 +241,7 @@ pub(super) fn edit(h: HWND, cmd: usize, custom: Option<u8>) -> Result<()> {
     refresh();
     Ok(())
 }
-/// 删除映射只解除引用；已保管的原件或旧快捷方式经确认后还原到桌面。
+/// 单项操作也先预览；复制原件仍在时另行确认，不能用普通还原授权清理副本。
 pub(super) fn file(h: HWND, remove: bool) -> Result<()> {
     // 安全：只取当前列表的行号，后续按稳定 ID 二次核对。
     let row = unsafe { SendDlgItemMessageW(h, 190, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
@@ -251,30 +263,7 @@ pub(super) fn file(h: HWND, remove: bool) -> Result<()> {
                 })
         });
     }
-    let how = if matches!(item.target, Some(Target::Path(_))) {
-        "解除映射，保留原件"
-    } else {
-        "从盒内移除并还原到桌面"
-    };
-    if !crate::ui::boxes::confirm_action(&format!("确定将「{}」{how}？", item.name)) {
-        return Ok(());
-    }
-    ensure!(!drop_target::busy(), "正在移入，请稍后操作");
-    APP.with_borrow_mut(|s| -> Result<()> {
-        let a = s.as_mut().context("应用不可用")?;
-        ensure!(
-            !a.read_only
-                && a.base
-                    .box_by_id(&id)
-                    .is_some_and(|b| b.items.contains(&item)),
-            "条目已改变或只读"
-        );
-        crate::restore::one(&a.paths, &mut a.base, &item.id)?;
-        Ok(())
-    })?;
-    super::super::repaint_box(&id);
-    refresh();
-    Ok(())
+    super::super::restore_item(&id, &item)
 }
 pub(super) fn kind(k: Kind) -> &'static str {
     match k {

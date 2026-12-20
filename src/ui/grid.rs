@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-pub const HEADER: f32 = 36.0;
+pub const HEADER: f32 = crate::model::GRID_HEADER as f32;
 const PAD: f32 = 6.0;
 const FOOT: f32 = 10.0;
 
@@ -108,12 +108,9 @@ impl<'a> Grid<'a> {
         labels: Option<bool>,
     ) -> Self {
         let labels = labels.unwrap_or(icon > 32);
+        let (cw, ch) = crate::model::grid_cell(icon, labels);
+        let (cw, ch) = (cw as f32, ch as f32);
         let icon = f32::from(icon);
-        let (cw, ch) = if !labels {
-            (icon + 16., icon + 16.)
-        } else {
-            (icon + 36., icon + 38.)
-        };
         let scale = dpi.max(1) as f32 / 96.;
         let width = width.max(0) as f32 / scale;
         let height = height.max(0) as f32 / scale;
@@ -455,6 +452,31 @@ mod tests {
             assert_eq!(g.marker(px(26), px(18)).0, 0);
             assert_eq!(g.origin(0).1, 6.);
         }
+    }
+
+    #[test]
+    fn fix_grid_fixed_capacity() -> anyhow::Result<()> {
+        use crate::model::Base;
+        let mut base = Base::default();
+        base.appearance.icon_dip = 20;
+        let b = &mut base.boxes[0];
+        b.fixed_grid = true;
+        b.layout.width = 196;
+        b.layout.height = 124;
+        let id = b.id.clone();
+        for i in 0..10 {
+            base.add_item(&id, &format!("{i}.url"))?;
+        }
+        let first = base.boxes[0].items[0].id.clone();
+        let saved = base.clone();
+        assert!(base.place_item(&first, &id, 10, |_| Ok(())).is_err());
+        assert_eq!(base, saved);
+        let other = base.create_box("另一个")?;
+        let incoming = base.add_item(&other, "外部.url")?;
+        assert!(base.place_item(&incoming, &id, 9, |_| Ok(())).is_err());
+        base.place_item(&first, &id, 9, |_| Ok(()))?;
+        assert_eq!(base.boxes[0].items[9].id, first);
+        Ok(())
     }
 
     #[test]

@@ -1,6 +1,9 @@
 //! 收纳盒窗口的内容：标题栏与空盒提示。
 //!
 //! 这里只把 `Base` 里的盒状态派生成窗口要画的内容，不持有窗口句柄。
+#[cfg(test)]
+#[path = "restore_tests.rs"]
+mod restore_tests;
 
 use crate::model::Base;
 use anyhow::{Context, Result};
@@ -80,8 +83,18 @@ pub(crate) fn paint(
     preview: Option<&super::grid::Grid>,
     light: bool,
 ) -> Result<()> {
-    let title_format = text_format(dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0, w!("Segoe UI"))?;
-    let small_format = text_format(dwrite, DWRITE_FONT_WEIGHT_NORMAL, 11.0, w!("Segoe UI"))?;
+    let title_format = text_format(
+        dwrite,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        14.0,
+        w!("Microsoft YaHei UI"),
+    )?;
+    let small_format = text_format(
+        dwrite,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        12.0,
+        w!("Microsoft YaHei UI"),
+    )?;
     // 箭头与菜单符号用符号字体，避免正文字体缺字。
     let symbol_format = text_format(
         dwrite,
@@ -91,6 +104,22 @@ pub(crate) fn paint(
     )?;
     // SAFETY: ctx 在 EndDraw 之前有效；下面所有指针都指向本函数栈上存活的数据。
     unsafe {
+        // 标题单行省略，右侧数量和按钮居中于各自的点击区域。
+        use windows::Win32::Graphics::DirectWrite::*;
+        for format in [&title_format, &small_format, &symbol_format] {
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        }
+        let ellipsis = dwrite.CreateEllipsisTrimmingSign(&title_format)?;
+        title_format.SetTrimming(
+            &DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                ..Default::default()
+            },
+            &ellipsis,
+        )?;
+        small_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        symbol_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
         let ink = if light { 0.10 } else { 1.0 };
         let strong = ctx
             .CreateSolidColorBrush(
@@ -109,7 +138,7 @@ pub(crate) fn paint(
                     r: ink,
                     g: ink,
                     b: ink,
-                    a: 0.55,
+                    a: 0.74,
                 },
                 None,
             )
@@ -123,7 +152,7 @@ pub(crate) fn paint(
         };
         if !view.hide_title {
             // 移动只展示行×列，不画每格边线，也不改变滚动偏移。
-            let top = 8.;
+            let top = 4.;
             let bottom = TITLE_HEIGHT_DIP - 4.;
             let title = preview
                 .map(|g| {
@@ -136,7 +165,12 @@ pub(crate) fn paint(
                 &title,
                 &title_format,
                 &strong,
-                rect(14., top, (width - 83.).max(14.), bottom),
+                rect(
+                    16.,
+                    top,
+                    (width - if view.locked { 100. } else { 78. }).max(16.),
+                    bottom,
+                ),
             );
             if view.locked {
                 draw_text(
@@ -144,16 +178,16 @@ pub(crate) fn paint(
                     LOCK_MARK,
                     &small_format,
                     &muted,
-                    rect(width - 88., top, width - 68., bottom),
+                    rect(width - 98., top, width - 76., bottom),
                 );
             }
             // 右侧只在悬停时露出关闭按钮；折叠箭头在其左侧。
             draw_text(
                 ctx,
-                if view.collapsed { "▸" } else { "▾" },
+                if view.collapsed { "⌄" } else { "⌃" },
                 &symbol_format,
                 &strong,
-                rect(width - 57., top, width - 34., bottom),
+                rect(width - 64., top, width - 32., bottom),
             );
             if view.header_hot {
                 draw_text(
@@ -161,7 +195,7 @@ pub(crate) fn paint(
                     "×",
                     &symbol_format,
                     &strong,
-                    rect(width - 24., top - 1., width - 5., bottom),
+                    rect(width - 32., top, width - 2., bottom),
                 );
             } else {
                 draw_text(
@@ -169,7 +203,7 @@ pub(crate) fn paint(
                     &view.count.to_string(),
                     &small_format,
                     &muted,
-                    rect(width - 27., top + 2., width - 3., bottom),
+                    rect(width - 32., top, width - 2., bottom),
                 );
             }
         }
@@ -179,10 +213,36 @@ pub(crate) fn paint(
         // 动画期间箭头显示目标方向，内容只按这一帧的实际可见高度裁剪。
         if view.empty_hint && height > header + 24.0 {
             // 空盒提示居中，窄盒也留出两侧的调整手柄。
-            small_format.SetTextAlignment(
-                windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_CENTER,
-            )?;
-            let center = (height + header) * 0.5;
+            let mut center = (height + header) * 0.5;
+            // 仅在展开后有足够空间时绘制淡色投放区，收起时避免裁切图形。
+            if height - header >= 88. && width >= 200. {
+                use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
+                let tint = ctx.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: if light { 0.15 } else { 0.72 },
+                        g: 0.64,
+                        b: 1.,
+                        a: 0.09,
+                    },
+                    None,
+                )?;
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(12., header + 4., width - 12., height - 12.),
+                        radiusX: 12.,
+                        radiusY: 12.,
+                    },
+                    &tint,
+                );
+                draw_text(
+                    ctx,
+                    "＋",
+                    &title_format,
+                    &muted,
+                    rect(width / 2. - 7., center - 27., width / 2. + 10., center - 5.),
+                );
+                center += 8.;
+            }
             draw_text(
                 ctx,
                 EMPTY_HINT,
@@ -268,22 +328,63 @@ pub(crate) fn confirm_action(message: &str) -> bool {
     }
 }
 
-/// 计划按条目计算冲突，公共桌面入口仅提示，不移动或替换。
+/// 策略只应用于本批，选择后仍有机会复核目标和取消。
+pub(crate) fn restore_policy() -> Option<crate::restore::Policy> {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    // 安全：当前消息线程同步显示系统对话框，静态文本在调用期间有效。
+    match unsafe {
+        MessageBoxW(
+            None,
+            w!(
+                "是否优先还原到原位置？\n\n选择“是”优先使用原目录，不可用时回退到个人桌面。\n选择“否”本次全部还原到个人桌面。\n两种方式都保留已有原件，映射项只解除映射。"
+            ),
+            w!("DeskCaddy · 本次还原位置"),
+            MB_YESNOCANCEL | MB_ICONQUESTION | MB_TASKMODAL,
+        )
+    } {
+        IDYES => Some(crate::restore::Policy::Original),
+        IDNO => Some(crate::restore::Policy::Desktop),
+        _ => None,
+    }
+}
+
+/// 重名是附加统计，不计入去向总数。
 pub(crate) fn restore_preview(plan: &crate::restore::Plan, scope: &str, delete: bool) -> String {
+    let counts = &plan.counts;
     let mut message = format!(
-        "将「{scope}」中的 {} 项还原。普通盒移回桌面，映射盒仅解除映射并保留原件。\n同名冲突 {} 项，将自动追加序号，保留已有文件和原始备份。",
+        "「{scope}」共 {} 项。\n原位置 {} 项，个人桌面 {} 项，解除映射 {} 项。\n原件仍在，跳过 {} 项。异常 {} 项。\n同名冲突 {} 项，将自动追加序号，保留已有文件和原始备份。",
         plan.items.len(),
+        counts.original,
+        counts.desktop,
+        counts.unmapped,
+        counts.existing,
+        counts.unavailable,
         plan.conflicts.len()
     );
+    message.push_str(match plan.policy {
+        crate::restore::Policy::Original => "\n优先原位置，原目录不可用时尝试个人桌面。",
+        crate::restore::Policy::Desktop => "\n本次全部到个人桌面，映射和复制保护保持不变。",
+    });
+    for (item, reason) in plan
+        .items
+        .iter()
+        .zip(&plan.previews)
+        .filter_map(|(it, row)| row.as_ref().err().map(|e| (it, e)))
+        .take(4)
+    {
+        message.push_str(&format!("\n异常  {}  {reason}", item.name));
+    }
     for name in plan.conflicts.iter().take(10) {
         message.push_str(&format!("\n• {name}"));
     }
     if plan.conflicts.len() > 10 {
         message.push_str("\n其余重名项也将自动编号。");
     }
-    message.push_str("\n\n来自公共桌面的复制项可能已有同名入口。桌面排列由 Windows 决定。");
+    if counts.existing > 0 {
+        message.push_str("\n\n跳过的副本留在盒内。可在详情列表单独核对后另存。");
+    }
     if delete {
-        message.push_str("\n全部还原成功后删除本盒。取消或发生失败时保留本盒。");
+        message.push_str("\n全部成功且没有待核对操作才删除本盒。");
     }
     message
 }
@@ -293,6 +394,7 @@ pub(crate) fn run_restore(
     paths: &crate::session::Paths,
     base: &mut Base,
     plan: &crate::restore::Plan,
+    confirm_copy: bool,
 ) -> Result<crate::restore::Summary> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::UI::Shell::{
@@ -309,12 +411,19 @@ pub(crate) fn run_restore(
             let (tx, rx) = std::sync::mpsc::channel();
             let (send, answer) = std::sync::mpsc::channel();
             let worker = scope.spawn(move || {
-                crate::restore::batch(paths, base, plan, |index| {
+                crate::restore::run_confirmed(paths, base, plan, confirm_copy, |index| {
                     tx.send(index).is_err() || answer.recv().unwrap_or(true)
                 })
             });
             while let Ok(index) = rx.recv() {
                 let name: Vec<u16> = plan.items[index].name.encode_utf16().chain([0]).collect();
+                let detail = format!(
+                    "第 {} 项，共 {} 项。取消后保留已完成的操作。",
+                    index + 1,
+                    plan.items.len()
+                );
+                let detail: Vec<_> = detail.encode_utf16().chain([0]).collect();
+                let _ = progress.SetLine(2, PCWSTR(detail.as_ptr()), false, None);
                 let _ = progress.SetLine(1, PCWSTR(name.as_ptr()), false, None);
                 let _ = progress.SetProgress64(index as u64, plan.items.len() as u64);
                 let _ = send.send(progress.HasUserCancelled().as_bool());
@@ -328,36 +437,59 @@ pub(crate) fn run_restore(
     }
 }
 
-/// 结果窗口显示整批计数，逐项错误同时写入诊断输出。
-pub(crate) fn show_summary(result: &crate::restore::Summary, deleted: bool) {
-    use windows::Win32::UI::WindowsAndMessaging::*;
-    let mut message = format!(
-        "已还原 {} 项，失败 {} 项，取消 {} 项。",
-        result.saved.len(),
+/// 解除映射单独统计，失败和跳过不占用成功数。每项路径都保留供横向滚动核对。
+fn summary_text(result: &crate::restore::Summary, deleted: bool) -> (String, Vec<String>) {
+    use crate::restore::Destination;
+    let unmapped = result
+        .outcomes
+        .iter()
+        .filter(|(_, v)| v.destination == Destination::Unmap)
+        .count();
+    let mut header = format!(
+        "还原 {} 项，解除映射 {} 项，跳过 {} 项，失败 {} 项，未开始 {} 项。",
+        result.saved.len().saturating_sub(unmapped),
+        unmapped,
+        result.skipped.len(),
         result.failed.len(),
         result.cancelled
     );
     if deleted {
-        message.push_str("\n已删除空盒。");
+        header.push_str(" 已删除空盒。");
     }
-    if !result.failed.is_empty() {
-        message.push_str("\n失败项保留在原盒，可稍后重试。");
+    let mut rows = vec![];
+    for (_, out) in &result.outcomes {
+        let label = match out.destination {
+            Destination::Original => "原位置",
+            Destination::Desktop => "个人桌面",
+            Destination::Unmap => "解除映射，保留原件",
+            Destination::Existing => "跳过，原件和副本均保留",
+        };
+        rows.push(format!(
+            "{}{}    {}    {}",
+            label,
+            if out.renamed { " · 自动编号" } else { "" },
+            out.path.display(),
+            out.reason.as_deref().unwrap_or("")
+        ));
     }
-    for (i, err) in result.failed.iter().enumerate() {
-        eprintln!("还原失败：{err}");
-        if i < 8 {
-            message.push_str(&format!("\n{err}"));
-        }
+    for err in &result.failed {
+        rows.push(format!(
+            "失败    {err}    请核对文件身份、目录权限和占用情况，在原盒重试。"
+        ));
     }
-    let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
-    // 安全：在当前 UI 线程同步显示自有结果文本。
-    unsafe {
-        MessageBoxW(
-            None,
-            windows::core::PCWSTR(text.as_ptr()),
-            w!("DeskCaddy · 还原结果"),
-            MB_OK | MB_TASKMODAL | MB_ICONINFORMATION,
-        );
+    if result.cancelled > 0 {
+        rows.push("已取消后续项目。再次打开原盒还原即可继续。".into());
+    }
+    if !result.skipped.is_empty() {
+        rows.push("保留的副本可在详情列表单独选择，核验后另存到个人桌面。".into());
+    }
+    (header, rows)
+}
+
+pub(crate) fn show_summary(result: &crate::restore::Summary, deleted: bool) {
+    let (header, rows) = summary_text(result, deleted);
+    if let Err(e) = crate::ui::recovery::report("还原结果", header.clone(), rows) {
+        crate::win::host::notify_user(&format!("{header} 详情显示失败。{e:#}"));
     }
 }
 

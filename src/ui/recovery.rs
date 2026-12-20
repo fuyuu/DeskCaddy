@@ -1,4 +1,4 @@
-//! 从独立备份选择版本并找回到个人桌面。
+//! 从独立备份选择版本，优先找回到安全的原目录。
 use crate::{
     backup::{self, Record},
     restore,
@@ -131,6 +131,8 @@ struct Template {
 }
 
 struct List {
+    caption: Option<&'static str>,
+    description: Option<String>,
     rows: Vec<String>,
     selected: Vec<usize>,
     report: bool,
@@ -165,12 +167,14 @@ impl List {
     }
 
     fn init(&self, hwnd: HWND) -> Result<()> {
-        let title = if self.report {
+        let title = self.caption.unwrap_or(if self.report {
             "找回结果"
         } else {
             "从备份找回"
-        };
-        let hint = if self.report {
+        });
+        let hint = if let Some(text) = &self.description {
+            text.clone()
+        } else if self.report {
             "下列为成功、跳过、损坏及失败清单。原始备份和收纳盒均保留。".to_owned()
         } else {
             format!(
@@ -219,52 +223,73 @@ impl List {
                 )?)
             };
             child(w!("STATIC"), &hint, 10, WINDOW_STYLE(0), 8, 6, 394, 29)?;
-            let style = if self.report {
-                LBS_NOSEL
+            if self.report {
+                // 报告自动换行且可复制，完整显示长路径、回退原因和重试提示。
+                let content = self
+                    .rows
+                    .iter()
+                    .map(|row| clean(row))
+                    .collect::<Vec<_>>()
+                    .join("\r\n\r\n");
+                child(
+                    w!("EDIT"),
+                    &content,
+                    11,
+                    WS_BORDER
+                        | WS_VSCROLL
+                        | WS_TABSTOP
+                        | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
+                    8,
+                    36,
+                    394,
+                    148,
+                )?;
             } else {
-                LBS_MULTIPLESEL
-            };
-            let list = child(
-                w!("LISTBOX"),
-                "",
-                11,
-                WS_BORDER
-                    | WS_VSCROLL
-                    | WS_HSCROLL
-                    | WS_TABSTOP
-                    | WINDOW_STYLE((style | LBS_NOINTEGRALHEIGHT) as u32),
-                8,
-                36,
-                394,
-                148,
-            )?;
-            SendMessageW(list, LB_SETHORIZONTALEXTENT, Some(WPARAM(6000)), None);
-            for row in &self.rows {
-                let text: Vec<u16> = clean(row).encode_utf16().chain([0]).collect();
-                ensure!(
-                    SendMessageW(
-                        list,
-                        LB_ADDSTRING,
-                        None,
-                        Some(LPARAM(text.as_ptr() as isize))
-                    )
-                    .0 >= 0,
-                    "预览列表写入失败"
+                let style = LBS_MULTIPLESEL;
+                let list = child(
+                    w!("LISTBOX"),
+                    "",
+                    11,
+                    WS_BORDER
+                        | WS_VSCROLL
+                        | WS_HSCROLL
+                        | WS_TABSTOP
+                        | WINDOW_STYLE((style | LBS_NOINTEGRALHEIGHT) as u32),
+                    8,
+                    36,
+                    394,
+                    148,
+                )?;
+                // 依据当前 DPI 和最长行计算水平范围，完整路径不能被固定宽度截断。
+                let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as usize;
+                let width = self
+                    .rows
+                    .iter()
+                    .map(|v| v.encode_utf16().count())
+                    .max()
+                    .unwrap_or(0);
+                SendMessageW(
+                    list,
+                    LB_SETHORIZONTALEXTENT,
+                    Some(WPARAM((width + 2) * 18 * dpi / 96)),
+                    None,
                 );
-            }
-            if !self.report {
+                for row in &self.rows {
+                    let text: Vec<u16> = clean(row).encode_utf16().chain([0]).collect();
+                    ensure!(
+                        SendMessageW(
+                            list,
+                            LB_ADDSTRING,
+                            None,
+                            Some(LPARAM(text.as_ptr() as isize))
+                        )
+                        .0 >= 0,
+                        "预览列表写入失败"
+                    );
+                }
                 child(w!("BUTTON"), "全选", 12, WS_TABSTOP, 8, 190, 45, 18)?;
                 child(w!("BUTTON"), "清空选择", 13, WS_TABSTOP, 57, 190, 58, 18)?;
-                child(
-                    w!("BUTTON"),
-                    "找回所选到桌面",
-                    1,
-                    WS_TABSTOP,
-                    244,
-                    190,
-                    95,
-                    18,
-                )?;
+                child(w!("BUTTON"), "找回所选", 1, WS_TABSTOP, 244, 190, 95, 18)?;
             }
             child(
                 w!("BUTTON"),
@@ -294,6 +319,51 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
                     let _ = EndDialog(hwnd, -1);
                     return 1;
                 }
+                // 字体由对话框持有到子控件销毁；报告默认聚焦关闭按钮，避免全选遮盖正文。
+                use windows::Win32::Graphics::Gdi::*;
+                let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96);
+                let font = CreateFontW(
+                    -((14 * dpi / 96) as i32),
+                    0,
+                    0,
+                    0,
+                    400,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    Default::default(),
+                    Default::default(),
+                    CLEARTYPE_QUALITY,
+                    0,
+                    w!("Microsoft YaHei UI"),
+                );
+                if !font.0.is_null() {
+                    if SetPropW(
+                        hwnd,
+                        w!("DeskCaddy.DialogFont"),
+                        Some(windows::Win32::Foundation::HANDLE(font.0)),
+                    )
+                    .is_ok()
+                    {
+                        for id in [1, 2, 10, 11, 12, 13] {
+                            SendDlgItemMessageW(
+                                hwnd,
+                                id,
+                                WM_SETFONT,
+                                WPARAM(font.0 as usize),
+                                LPARAM(1),
+                            );
+                        }
+                    } else {
+                        let _ = DeleteObject(font.into());
+                    }
+                }
+                if list.report
+                    && let Ok(close) = GetDlgItem(Some(hwnd), 2)
+                {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(close));
+                }
                 // 隔离窗口测试仅向本次对话框发送选择与确认，不模拟全局鼠标输入。
                 #[cfg(test)]
                 if tests::AUTO.get() {
@@ -308,6 +378,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> is
                     );
                     let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
+                if list.report {
+                    return 0;
+                }
+            }
+            WM_NCDESTROY => {
+                // 安全：仅释放本窗口创建的字体，子控件已经销毁。
+                if let Ok(font) = RemovePropW(hwnd, w!("DeskCaddy.DialogFont")) {
+                    let _ = windows::Win32::Graphics::Gdi::DeleteObject(
+                        windows::Win32::Graphics::Gdi::HGDIOBJ(font.0),
+                    );
+                }
+                return 0;
             }
             WM_CLOSE => {
                 let _ = EndDialog(hwnd, 0);
@@ -377,6 +459,8 @@ pub(crate) fn open(paths: &Paths) -> Result<()> {
     };
     let (records, damaged) = backup::scan(paths, &root)?;
     let mut list = List {
+        caption: None,
+        description: None,
         rows: preview(paths, &records),
         selected: vec![],
         report: false,
@@ -387,6 +471,8 @@ pub(crate) fn open(paths: &Paths) -> Result<()> {
     }
     let summary = restore::recover_selected(paths, &records, &list.selected)?;
     let mut report = List {
+        caption: None,
+        description: None,
         rows: results(summary, damaged),
         selected: vec![],
         report: true,
@@ -394,6 +480,58 @@ pub(crate) fn open(paths: &Paths) -> Result<()> {
     };
     report.show()?;
     Ok(())
+}
+
+/// 同步报告由当前 STA 持有，支持换行和复制完整路径。
+pub(crate) fn report(caption: &'static str, description: String, rows: Vec<String>) -> Result<()> {
+    List {
+        caption: Some(caption),
+        description: Some(description),
+        rows,
+        selected: vec![],
+        report: true,
+        damaged: 0,
+    }
+    .show()?;
+    Ok(())
+}
+
+/// 启动已持有单实例锁。先只读展示现场，用户第二次明确确认才允许切换。
+pub(crate) fn damaged(paths: &Paths, error: &anyhow::Error) -> Result<bool> {
+    let plan = crate::store::recovery_plan(paths)?;
+    let mut rows = vec![format!("启动受限  {error:#}")];
+    if let Some(file) = &plan.candidate {
+        rows.push(format!("已验证候选快照  {}", file.display()));
+    }
+    rows.extend(plan.warnings.iter().cloned());
+    rows.extend(plan.changes.iter().cloned());
+    rows.extend(
+        plan.evidence
+            .iter()
+            .map(|p| format!("待核对  {}", p.display())),
+    );
+    let hint = if plan.candidate.is_some() {
+        "当前禁止移入、还原和删除。关闭此列表后可选择恢复。切换前将保留原库和日志，不移动文件。"
+    } else {
+        "没有可信快照，当前仅能核对文件和备份。请保留现场，连接原备份盘后重新启动。"
+    };
+    report("数据库恢复核对", hint.into(), rows)?;
+    let Some(path) = &plan.candidate else {
+        return Ok(false);
+    };
+    if !crate::ui::boxes::confirm_action(&format!(
+        "确认从以下快照恢复数据库？\n{}\n需核对 {} 项文件变化。当前库和日志将保留在 Recovery 目录。",
+        path.display(),
+        plan.changes.len()
+    )) {
+        return Ok(false);
+    }
+    let archive = crate::store::restore_snapshot(paths, &plan, true)?;
+    crate::win::host::notify_user(&format!(
+        "已恢复快照，原库和日志保存在 {}",
+        archive.display()
+    ));
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -407,6 +545,8 @@ mod tests {
     #[test]
     fn p21_recover_dialog_selection() -> Result<()> {
         let mut list = List {
+            caption: None,
+            description: None,
             rows: vec!["版本一  相同.lnk".into(), "版本二  相同.lnk".into()],
             selected: vec![],
             report: false,

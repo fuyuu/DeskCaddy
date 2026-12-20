@@ -41,7 +41,11 @@ impl Layer {
 /// 因此不会把焦点从用户当前应用上夺走。
 pub fn apply_layer(hwnd: HWND, layer: Layer) -> Result<()> {
     // 只调层级与可见性，位置尺寸一律不动；SWP_NOACTIVATE 保证不抢焦点。
-    let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    // 层级管理器已明确指定目标层级，跳过系统拖动的置前拦截，确保撤销置顶也能生效。
+    let keep = SWP_NOMOVE
+        | SWP_NOSIZE
+        | SWP_NOACTIVATE
+        | windows::Win32::UI::WindowsAndMessaging::SWP_NOSENDCHANGING;
     match layer {
         Layer::Temporary => {
             // 已可见的窗口直接置顶会偶发不生效：系统可能还没处理完它的首次呈现，

@@ -4,7 +4,12 @@
 //! 这样托盘菜单和盒窗回调都能同线程访问，不需要跨线程共享。
 //! 所有窗口都必须在创建它们的线程上销毁，因此注册表同样放在线程局部存储里。
 
+mod actions;
+mod alignment;
 mod panel;
+mod surface;
+pub(super) use actions::busy as restore_busy;
+use actions::{manual_snapshot, restore_item};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -319,7 +324,7 @@ pub fn set_layer_all(layer: Layer) {
 }
 
 /// 冲突及启动失败通过托盘提示；无托盘时仍保留诊断信息。
-pub(super) fn notify_user(message: &str) {
+pub(crate) fn notify_user(message: &str) {
     eprintln!("{message}");
     TRAY.with(|cell| {
         if let Some(tray) = cell.borrow_mut().as_mut() {
@@ -1068,17 +1073,35 @@ pub(super) fn persist() {
     if drop_target::defer_save() {
         return;
     }
-    APP.with(|cell| {
-        let cell = cell.borrow();
-        let Some(app) = cell.as_ref() else { return };
-        if app.read_only {
-            eprintln!("配置只读打开，本次不保存");
-            return;
+    // 未提交的修改不能留在界面等待下次误写。先回滚模型，再释放借用并同步原生窗口。
+    let failure = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        if app.read_only || store::committed(&app.paths).as_ref() == Some(&app.base) {
+            return None;
         }
-        if let Err(err) = store::save(&app.paths, &app.base) {
-            eprintln!("保存配置失败：{err:#}");
+        let error = store::save(&app.paths, &app.base).err()?;
+        let mut discarded = Vec::new();
+        if let Some(old) = store::committed(&app.paths) {
+            app.base = old;
+            app.boxes.retain(|id, window| {
+                if app.base.box_by_id(id).is_some() {
+                    return true;
+                }
+                discarded.push(*window);
+                false
+            });
         }
+        Some((error, discarded))
     });
+    if let Some((error, discarded)) = failure {
+        for window in discarded {
+            close_deleted_box(window);
+        }
+        panel::refresh();
+        refresh_styles();
+        refresh_layers();
+        notify_user(&format!("保存配置失败，已恢复上次提交的状态。{error:#}"));
+    }
 }
 
 /// 执行托盘菜单命令。
@@ -1116,7 +1139,14 @@ fn handle_command(command: Command) {
             let created = APP.with(|cell| {
                 let mut cell = cell.borrow_mut();
                 let app = cell.as_mut()?;
-                app.base.create_box("新收纳盒").ok()
+                let mut next = app.base.clone();
+                let id = next.create_box("新收纳盒").ok()?;
+                if let Err(e) = place_new_box(&mut next, &id) {
+                    notify_user(&e.to_string());
+                    return None;
+                }
+                app.base = next;
+                Some(id)
             });
             if let Some(box_id) = created {
                 if let Err(err) = open_box_window(&box_id) {
@@ -1262,6 +1292,7 @@ fn open_box_window(box_id: &str) -> Result<WindowId> {
                         }
                     }
                     WM_CAPTURECHANGED | windows::Win32::UI::WindowsAndMessaging::WM_CANCELMODE => {
+                        alignment::clear();
                         click.cancel();
                         press = Press::default();
                         if sizing.take().is_some() {
@@ -1274,13 +1305,21 @@ fn open_box_window(box_id: &str) -> Result<WindowId> {
                         step_fold(hwnd, window, &id, false);
                         return Some(LRESULT(0));
                     }
-                    WM_RBUTTONUP => show_box_menu(hwnd, &id),
-                    WM_MOVING if !moved => {
-                        moved = true;
-                        set_grid_preview(Some(&id));
-                        repaint_box(&id);
+                    WM_RBUTTONUP => actions::context_menu(hwnd, &id, lparam),
+                    WM_MOVING => {
+                        if !moved {
+                            moved = true;
+                            set_grid_preview(Some(&id));
+                            repaint_box(&id);
+                        }
+                        // 安全：仅在系统移动回调内修改建议矩形，测试空参数不解引用。
+                        if let Some(r) = unsafe { (lparam.0 as *mut RECT).as_mut() } {
+                            alignment::moving(hwnd, r);
+                            return Some(LRESULT(1));
+                        }
                     }
                     WM_EXITSIZEMOVE if std::mem::take(&mut moved) => {
+                        alignment::clear();
                         set_grid_preview(None);
                         finish_drag(hwnd, &id);
                         restore_position(hwnd, window, &id);
@@ -1376,9 +1415,70 @@ fn current_layout(id: &str) -> Option<crate::model::Layout> {
     })
 }
 
+/// 按现有盒的展开边界寻找空位，不移动原盒。主屏放不下再尝试其他屏幕。
+fn place_new_box(base: &mut Base, id: &str) -> Result<()> {
+    let screens = monitor::enumerate();
+    let mut occupied: Vec<_> = base
+        .boxes
+        .iter()
+        .filter(|b| b.id != id && !b.archived)
+        .filter_map(|b| {
+            let mut l = b.layout.clone();
+            l.collapsed = false;
+            bounds_on(&screens, &l).map(|x| x.0)
+        })
+        .collect();
+    occupied.extend(panel::widgets::occupied());
+    let layout = &mut base.box_mut(id).context("缺少新盒")?.layout;
+    for screen in screens
+        .iter()
+        .filter(|m| m.primary)
+        .chain(screens.iter().filter(|m| !m.primary))
+    {
+        // 优先留白，空间紧张时允许贴边。向上取整避免分数缩放下侵入相邻窗口。
+        for margin in [12, 0] {
+            let scale = monitor::scale(screen.dpi);
+            let gap = (margin as f64 * scale).ceil() as i32;
+            let mut xs = vec![screen.work.left + gap];
+            let mut ys = vec![screen.work.top + gap];
+            for other in &occupied {
+                xs.push(other.right + gap);
+                ys.push(other.bottom + gap);
+            }
+            xs.sort_unstable();
+            xs.dedup();
+            ys.sort_unstable();
+            ys.dedup();
+            for y in ys {
+                for &x in &xs {
+                    let dx = ((x - screen.work.left) as f64 / scale).ceil() as i32;
+                    let dy = ((y - screen.work.top) as f64 / scale).ceil() as i32;
+                    let mut candidate = layout.clone();
+                    candidate.screen = screen.id.clone();
+                    candidate.x = dx;
+                    candidate.y = dy;
+                    let rect = monitor::place(screen, &candidate);
+                    if screen.work.contains(&rect) && occupied.iter().all(|r| r.overlap(&rect) == 0)
+                    {
+                        *layout = candidate;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    bail!("桌面没有足够空位，请先缩小或归档收纳盒")
+}
+
 /// 只用标题栏确定锚点，展开时不向上跳动，也不覆盖完整布局高度。
 fn box_bounds(layout: &crate::model::Layout) -> Option<(Rect, u32, Viewport)> {
-    let screens = monitor::enumerate();
+    bounds_on(&monitor::enumerate(), layout)
+}
+
+fn bounds_on(
+    screens: &[monitor::Monitor],
+    layout: &crate::model::Layout,
+) -> Option<(Rect, u32, Viewport)> {
     let mut anchor = layout.clone();
     if layout.circular {
         anchor.width = layout.diameter.clamp(240, 8192);
@@ -1386,7 +1486,7 @@ fn box_bounds(layout: &crate::model::Layout) -> Option<(Rect, u32, Viewport)> {
     } else {
         anchor.height = boxes::TITLE_HEIGHT_DIP as i32;
     }
-    let placed = monitor::resolve(&screens, &anchor)?;
+    let placed = monitor::resolve(screens, &anchor)?;
     let mut rect = placed.rect;
     if layout.circular {
         // 屏幕放不下时等比缩小，不覆盖用户保存的直径。
@@ -1765,6 +1865,7 @@ pub(super) fn insertion(
     id: &str,
     pt: &windows::Win32::Foundation::POINTL,
 ) -> Option<(usize, drop_target::Line)> {
+    let moving = super::drop_source::current();
     let win = APP.with_borrow(|slot| slot.as_ref()?.boxes.get(id).copied())?;
     let hwnd = REGISTRY.with_borrow(|r| r.hwnd(win))?;
     let mut p = POINT { x: pt.x, y: pt.y };
@@ -1800,7 +1901,22 @@ pub(super) fn insertion(
             state.filenames,
             hide_header,
         );
-        Some(grid.marker(p.x, p.y))
+        let (slot, line) = grid.marker(p.x, p.y);
+        // 末行下方留白不是新的一行。折叠标题仍可投放到盒内首个空位。
+        let same = moving
+            .as_ref()
+            .is_some_and(|id| items.iter().any(|it| &it.id == id));
+        let requested =
+            if state.fixed_grid && !state.layout.circular && grid.header(p.x, p.y) && !same {
+                None
+            } else {
+                Some(slot)
+            };
+        let at = state
+            .drop_slot(app.base.appearance.icon_dip, requested, same)
+            .ok()?
+            .unwrap_or(slot);
+        Some((at, line))
     })
 }
 
@@ -1863,6 +1979,42 @@ fn release_item(hwnd: HWND) {
     }
 }
 
+/// 右键与左键共用网格、滚动偏移、折叠状态和 DPI 换算。
+fn hit_item(
+    id: &str,
+    mut rect: RECT,
+    dpi: u32,
+    point: (i32, i32),
+) -> Option<(crate::model::Item, Option<u64>)> {
+    let offset = content_rect(id, &mut rect, dpi);
+    let hit = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        if matches!(app.session.shown(&app.base, id)?, Shown::Hidden) || app.folds.contains_key(id)
+        {
+            return None;
+        }
+        let hide_header = header_hidden(app, id)?;
+        let state = app.base.box_by_id(id)?;
+        let items = &state.items;
+        let grid = app.grids.get_mut(id)?.arranged(
+            rect.right,
+            rect.bottom,
+            dpi,
+            items,
+            state.icon_dip.unwrap_or(app.base.appearance.icon_dip),
+            state.filenames,
+            hide_header,
+        );
+        Some((
+            items
+                .get(grid.hit(point.0 - offset, point.1 - offset)?)?
+                .clone(),
+            app.session.summon_token(),
+        ))
+    });
+    hit
+}
+
 /// 网格与标题栏分别处理鼠标捕获，松手时再次按最新网格核对条目身份。
 fn item_pointer(
     hwnd: HWND,
@@ -1919,32 +2071,7 @@ fn item_pointer(
         }
         dpi
     };
-    let offset = content_rect(id, &mut rect, dpi);
-    let hit = APP.with_borrow_mut(|slot| {
-        let app = slot.as_mut()?;
-        if matches!(app.session.shown(&app.base, id)?, Shown::Hidden) || app.folds.contains_key(id)
-        {
-            return None;
-        }
-        let hide_header = header_hidden(app, id)?;
-        let state = app.base.box_by_id(id)?;
-        let items = &state.items;
-        let grid = app.grids.get_mut(id)?.arranged(
-            rect.right,
-            rect.bottom,
-            dpi,
-            items,
-            state.icon_dip.unwrap_or(app.base.appearance.icon_dip),
-            state.filenames,
-            hide_header,
-        );
-        Some((
-            items
-                .get(grid.hit(point.0 - offset, point.1 - offset)?)?
-                .clone(),
-            app.session.summon_token(),
-        ))
-    });
+    let hit = hit_item(id, rect, dpi, point);
     let Some((item, token)) = hit else {
         click.cancel();
         return msg != WM_LBUTTONDOWN;
@@ -2205,6 +2332,7 @@ fn run_box_action(scope: Option<&str>, delete: bool, dest: Option<&str>) {
 /// 对话框和文件处理期间不持有 APP 借用，部分成功时也同步已经提交的列表。
 fn box_action(scope: Option<&str>, delete: bool, dest: Option<&str>) -> Result<()> {
     use crate::restore;
+    let _guard = actions::Guard::enter()?;
     finish_all_folds();
     if drop_target::busy() {
         bail!("正在移入，请稍后重试");
@@ -2219,7 +2347,19 @@ fn box_action(scope: Option<&str>, delete: bool, dest: Option<&str>) -> Result<(
     let name = scope
         .and_then(|id| base.box_by_id(id))
         .map_or("全部收纳盒", |b| b.name.as_str());
-    let plan = restore::plan(&paths, &base, scope)?;
+    let has_items = base
+        .boxes
+        .iter()
+        .any(|b| scope.is_none_or(|id| b.id == id) && !b.items.is_empty());
+    let policy = if has_items && dest.is_none() {
+        let Some(policy) = boxes::restore_policy() else {
+            return Ok(());
+        };
+        policy
+    } else {
+        restore::Policy::Original
+    };
+    let plan = restore::plan_with(&paths, &base, scope, policy)?;
     if plan.items.is_empty() && !delete {
         notify_user("没有可还原的条目。");
         return Ok(());
@@ -2245,14 +2385,14 @@ fn box_action(scope: Option<&str>, delete: bool, dest: Option<&str>) -> Result<(
         bail!("确认期间数据已变化，请重新查看计划");
     }
     let summary = if dest.is_none() && !plan.items.is_empty() {
-        Some(boxes::run_restore(&paths, &mut base, &plan)?)
+        Some(boxes::run_restore(&paths, &mut base, &plan, false)?)
     } else {
         None
     };
     let remove = delete
         && summary
             .as_ref()
-            .is_none_or(|r| r.cancelled == 0 && r.failed.is_empty());
+            .is_none_or(|r| r.cancelled == 0 && r.failed.is_empty() && r.skipped.is_empty());
     let deletion = if remove {
         restore::delete_box(&paths, &mut base, scope.context("缺少原盒")?, dest)
     } else {
@@ -2277,6 +2417,7 @@ fn box_action(scope: Option<&str>, delete: bool, dest: Option<&str>) -> Result<(
         close_deleted_box(win);
     }
     refresh_layers();
+    panel::refresh();
     if let Some(result) = summary {
         boxes::show_summary(&result, deleted);
     }
@@ -2298,7 +2439,7 @@ fn close_deleted_box(win: WindowId) {
 }
 
 /// 在鼠标位置弹出盒菜单。
-fn show_box_menu(hwnd: HWND, box_id: &str) {
+fn show_box_menu(hwnd: HWND, box_id: &str, point: POINT) {
     // SAFETY: 菜单句柄在本函数内创建并销毁；窗口句柄由宿主提供且有效。
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
@@ -2335,7 +2476,7 @@ fn show_box_menu(hwnd: HWND, box_id: &str) {
             if mapped {
                 w!("解除本盒全部映射…")
             } else {
-                w!("还原本盒到桌面…")
+                w!("还原本盒…")
             },
         );
         let (nonempty, targets) = APP.with_borrow(|slot| {
@@ -2382,8 +2523,6 @@ fn show_box_menu(hwnd: HWND, box_id: &str) {
                 );
             }
         }
-        let mut point = POINT::default();
-        let _ = GetCursorPos(&mut point);
         let picked = TrackPopupMenu(
             menu,
             TPM_RETURNCMD
@@ -2624,6 +2763,31 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let result = catch_unwind(AssertUnwindSafe(|| {
+        // 系统拖动可能嵌套请求置前，只限制本实例常驻盒，保留快捷键临时前置。
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MA_NOACTIVATE, WM_MOUSEACTIVATE, WM_WINDOWPOSCHANGING,
+        };
+        if matches!(msg, WM_WINDOWPOSCHANGING | WM_MOUSEACTIVATE) {
+            let window = REGISTRY.with_borrow(|r| r.slots.get(&(hwnd.0 as isize)).map(|s| s.id));
+            if let Some(win) = window
+                && win != CONTROL
+                && APP.with(|cell| {
+                    cell.try_borrow().is_ok_and(|s| {
+                        s.as_ref().is_some_and(|app| {
+                            !app.session.summoning() && app.boxes.values().any(|v| *v == win)
+                        })
+                    })
+                })
+            {
+                if msg == WM_MOUSEACTIVATE {
+                    return Some(LRESULT(MA_NOACTIVATE as isize));
+                }
+                // 安全：WM_WINDOWPOSCHANGING 提供当前回调可写的 WINDOWPOS。
+                unsafe {
+                    keep_on_desktop(lparam);
+                }
+            }
+        }
         // 系统关闭窗口时也要在句柄失效前撤销注册。
         if msg == WM_CLOSE || msg == windows::Win32::UI::WindowsAndMessaging::WM_DESTROY {
             drop_target::revoke(hwnd);
@@ -2639,6 +2803,19 @@ unsafe extern "system" fn wnd_proc(
         Ok(Some(value)) => value,
         // 未处理或发生 panic 都退回默认窗口过程，避免留下半处理状态。
         Ok(None) | Err(_) => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// 安全前提：参数来自当前线程的 WM_WINDOWPOSCHANGING，不能保存系统结构指针。
+unsafe fn keep_on_desktop(l: LPARAM) {
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_BOTTOM, WINDOWPOS};
+    // 安全：调用点已确认消息类型，系统结构在回调返回前可写。
+    if let Some(pos) = unsafe { (l.0 as *mut WINDOWPOS).as_mut() } {
+        pos.flags |= SWP_NOACTIVATE;
+        // 只有主动切换层级时才允许解除置顶，普通拖动和显示请求只能置底。
+        if pos.hwndInsertAfter != HWND_BOTTOM {
+            pos.flags |= SWP_NOZORDER;
+        }
     }
 }
 
@@ -2932,7 +3109,15 @@ impl Host {
     pub fn launch(paths: &Paths) -> Result<Self> {
         // 恢复日志可能提交索引，先取得单实例所有权，避免第二个进程同时恢复。
         let host = Self::start(paths.root())?;
-        let loaded = store::load(paths)?;
+        let loaded = match store::load(paths) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                if !crate::ui::recovery::damaged(paths, &error)? {
+                    return Err(error);
+                }
+                store::load(paths)?
+            }
+        };
         if loaded.damaged {
             eprintln!("警告：配置与备份都不可用，已只读打开并保留现场");
         } else if loaded.read_only {
@@ -2980,6 +3165,11 @@ impl Host {
             if let Err(err) = open_box_window(&id) {
                 eprintln!("创建盒窗失败：{err:#}");
             }
+        }
+        if !loaded.read_only
+            && let Err(e) = panel::widgets::load(paths)
+        {
+            notify_user(&format!("插件加载失败。{e:#}"));
         }
         refresh_styles();
         refresh_layers();
@@ -3158,6 +3348,12 @@ impl Host {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            // 自动快照失败不回滚已提交业务。离开当前窗口回调后再提示，避免重入借用。
+            if let Some(warning) =
+                APP.with_borrow(|slot| store::take_warning(&slot.as_ref()?.paths))
+            {
+                notify_user(&warning);
+            }
         }
     }
 }
@@ -3188,6 +3384,8 @@ impl Drop for Host {
             return;
         }
         panel::close();
+        alignment::clear();
+        panel::widgets::shutdown();
         appearance::close();
         finish_all_folds();
         if summon_token().is_some() {
@@ -3423,10 +3621,11 @@ mod tests {
         for i in 0..100 {
             base.add_item(&id, &format!("隔离测试长文件名称 {i}.url"))?;
         }
+        // 先明确写入样例索引，避免把无配置的遗留实体当成全新安装。
+        store::save(&paths, &base)?;
         let link = store::item_path(&paths, &base.boxes[0].items[0]);
         fs::create_dir_all(link.parent().unwrap())?;
         fs::write(&link, b"[InternetShortcut]\r\nURL=about:blank\r\n")?;
-        store::save(&paths, &base)?;
         let host = Host::launch(&paths)?;
         let win = WindowId(1);
         let hwnd = host.hwnd(win).unwrap();
@@ -3568,7 +3767,7 @@ mod tests {
                 None,
             )?
         };
-        let saved = std::fs::read(paths.data.join("state.json"))?;
+        let saved = std::fs::read(paths.database()?)?;
         for mode in 0..3 {
             // 分别模拟常驻开启、常驻关闭、手势隐藏。
             APP.with(|cell| {
@@ -3625,7 +3824,7 @@ mod tests {
             press(toggle);
             on_launch_result(summon_token().unwrap(), Launch::Cancelled, "");
             check(mode == 0, false);
-            assert_eq!(std::fs::read(paths.data.join("state.json"))?, saved);
+            assert_eq!(std::fs::read(paths.database()?)?, saved);
             APP.with(|cell| assert_eq!(cell.borrow().as_ref().unwrap().base.boxes, base.boxes));
         }
         // 安全：仅销毁本测试创建的编辑控件。
@@ -3660,6 +3859,40 @@ mod tests {
         let mut probe = Hotkeys::new(HWND::default());
         probe.replace("Ctrl+Shift+J", || Ok(()))?;
         probe.escape(true)?;
+        Ok(())
+    }
+
+    // 通过真实盒窗宿主提交失败，核对界面持有的常驻模型和重开结果。
+    #[test]
+    fn db05_host_rollback() -> Result<()> {
+        let root = tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let old = store::load(&paths)?.base;
+        let _host = Host::launch(&paths)?;
+        let raw = rusqlite::Connection::open(paths.database()?)?;
+        raw.execute_batch("BEGIN IMMEDIATE")?;
+        APP.with_borrow_mut(|slot| slot.as_mut().unwrap().base.boxes[0].layout.x += 55);
+        persist();
+        raw.execute_batch("ROLLBACK")?;
+        APP.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().base, old));
+        assert_eq!(store::load(&paths)?.base, old);
+        // 让真实保存连接耗尽可分配页，再通过延迟外键约束单独模拟提交阶段失败。
+        crate::db::delta::LIMIT_NEXT_SAVE.set(true);
+        APP.with_borrow_mut(|slot| {
+            slot.as_mut().unwrap().base.boxes[0].name = "超出容量".repeat(100_000);
+        });
+        persist();
+        APP.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().base, old));
+        assert_eq!(store::load(&paths)?.base, old);
+        raw.execute_batch(
+            "CREATE TABLE deferred_failure(id TEXT REFERENCES boxes(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER reject_commit AFTER UPDATE ON boxes
+             BEGIN INSERT INTO deferred_failure VALUES('missing'); END",
+        )?;
+        APP.with_borrow_mut(|slot| slot.as_mut().unwrap().base.boxes[0].layout.y += 55);
+        persist();
+        APP.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().base, old));
+        assert_eq!(store::load(&paths)?.base, old);
         Ok(())
     }
 
@@ -4163,6 +4396,213 @@ mod tests {
         assert_eq!(saved.appearance, b.appearance);
         command(171);
         assert!(shown(130) && !shown(191));
+        Ok(())
+    }
+
+    #[test]
+    fn polish_drag_alignment() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let root = tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let host = Host::launch(&paths)?;
+        host.show_panel()?;
+        let hwnd = host.hwnd(WindowId(1)).unwrap();
+        // 安全：只模拟本 STA 的移动消息，矩形只在同步调用期间可写。
+        unsafe {
+            let panel = panel::window().unwrap();
+            SendDlgItemMessageW(panel, 230, BM_CLICK, WPARAM(0), LPARAM(0));
+            SendDlgItemMessageW(panel, 231, BM_CLICK, WPARAM(0), LPARAM(0));
+            let r = panel::widgets::occupied()[0];
+            let gap = (GetDpiForWindow(hwnd) as f32 / 96. * 8.).round() as i32;
+            let mut proposed = RECT {
+                left: r.left + 3,
+                top: r.bottom + gap - 2,
+                right: r.left + 203,
+                bottom: r.bottom + gap + 98,
+            };
+            SendMessageW(
+                hwnd,
+                WM_MOVING,
+                None,
+                Some(LPARAM((&raw mut proposed) as isize)),
+            );
+            assert_eq!(alignment::visible_count(), 2);
+            assert_eq!((proposed.left, proposed.top), (r.left, r.bottom + gap));
+            assert_eq!(
+                (
+                    proposed.right - proposed.left,
+                    proposed.bottom - proposed.top
+                ),
+                (200, 100)
+            );
+            SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None);
+            assert_eq!(alignment::visible_count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn polish_widget_proportions() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let root = tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let host = Host::launch(&paths)?;
+        host.show_panel()?;
+        let panel = panel::window().unwrap();
+        // 安全：在本线程原生面板启用两个组件，验证参考图的宽高比例。
+        for id in [230, 231, 232] {
+            unsafe {
+                SendDlgItemMessageW(panel, id, BM_CLICK, WPARAM(0), LPARAM(0));
+            }
+        }
+        let r = panel::widgets::occupied();
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].width(), r[1].width());
+        for (rect, ratio) in r.iter().zip([1.96, 1.4]) {
+            assert!((rect.width() as f32 / rect.height() as f32 - ratio).abs() < 0.04);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn polish_exact_fit_and_full_desktop() -> Result<()> {
+        // 工作区刚好容纳一盒时允许贴边，第二盒绝不能挤到第一盒上。
+        let screens = monitor::enumerate();
+        let m = screens.iter().find(|s| s.primary).unwrap();
+        let mut base = Base::default();
+        base.boxes.clear();
+        let id = base.create_box("占满")?;
+        let layout = &mut base.box_mut(&id).unwrap().layout;
+        layout.width = (m.work.width() as f64 / monitor::scale(m.dpi)).floor() as i32;
+        layout.height = (m.work.height() as f64 / monitor::scale(m.dpi)).floor() as i32;
+        place_new_box(&mut base, &id)?;
+        if screens.len() == 1 {
+            let next = base.create_box("无空位")?;
+            assert!(place_new_box(&mut base, &next).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn polish_resident_rejects_implicit_raise() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        // 撤销置顶同样可能把普通窗口提升到应用前。层级管理器自行跳过此消息。
+        let mut pos = WINDOWPOS {
+            hwndInsertAfter: HWND_NOTOPMOST,
+            ..Default::default()
+        };
+        // 安全：测试结构在本次同步调用期间独占且可写。
+        unsafe { keep_on_desktop(LPARAM((&raw mut pos) as isize)) };
+        assert!(pos.flags.contains(SWP_NOZORDER | SWP_NOACTIVATE));
+    }
+
+    #[test]
+    fn polish_resident_stays_below_panel() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let root = tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let host = Host::launch(&paths)?;
+        host.show_panel()?;
+        let panel = panel::window().unwrap();
+        let hwnd = host.hwnd(WindowId(1)).unwrap();
+        // 安全：仅向本次隔离宿主发出普通置前请求，再沿实际 Z 序查找控制面板。
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )?;
+            let mut cursor = hwnd;
+            while let Ok(prev) = GetWindow(cursor, GW_HWNDPREV) {
+                if prev == panel {
+                    return Ok(());
+                }
+                cursor = prev;
+            }
+        }
+        bail!("常驻盒盖住了普通窗口")
+    }
+
+    #[test]
+    fn polish_plugin_center() -> Result<()> {
+        let root = tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        // 在宿主写入完成后短暂查询，避免额外连接锁住隔离目录的数据库文件。
+        let count = |paths: &Paths, enabled: bool| -> Result<i32> {
+            let conn = rusqlite::Connection::open(paths.database()?)?;
+            Ok(conn.query_row(
+                "SELECT count(*) FROM settings WHERE key IN ('plugin_clock','plugin_meter') AND value=?",
+                [enabled], |r| r.get(0),
+            )?)
+        };
+        let host = Host::launch(&paths)?;
+        host.show_panel()?;
+        let hwnd = panel::window().unwrap();
+        // 安全：只点击此 STA 拥有的原生按钮，核对切页、启停和配置。
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            for id in [230, 231, 232] {
+                let button = GetDlgItem(Some(hwnd), id)?;
+                assert!(IsWindowVisible(button).as_bool());
+                SendMessageW(button, BM_CLICK, None, None);
+            }
+            assert_eq!(count(&paths, true)?, 2);
+            // 使用相同隔离目录重启，检查实际窗口恢复和桌面避让。
+            drop(host);
+            assert!(panel::widgets::occupied().is_empty());
+        }
+        // 原 STA 的调度队列异步退出，以新线程模拟下一次进程启动，只传入路径。
+        std::thread::spawn(move || -> Result<()> {
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            // 安全：仅向重启后本线程创建的面板发送同步消息。
+            unsafe {
+                let restarted = Host::launch(&paths)?;
+                let rects = panel::widgets::occupied();
+                assert_eq!(rects.len(), 2);
+                assert_eq!(rects[0].overlap(&rects[1]), 0);
+                restarted.show_panel()?;
+                let hwnd = panel::window().unwrap();
+                SendDlgItemMessageW(hwnd, 230, BM_CLICK, WPARAM(0), LPARAM(0));
+                SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(176)), Some(LPARAM(0)));
+                let base = store::load(&paths)?.base;
+                assert_eq!(base.boxes.len(), 2);
+                for b in &base.boxes {
+                    let bounds = box_bounds(&b.layout).unwrap().0;
+                    assert!(rects.iter().all(|r| r.overlap(&bounds) == 0));
+                }
+                SendDlgItemMessageW(hwnd, 230, BM_CLICK, WPARAM(0), LPARAM(0));
+                for id in [231, 232] {
+                    SendDlgItemMessageW(hwnd, id, BM_CLICK, WPARAM(0), LPARAM(0));
+                }
+                assert_eq!(count(&paths, false)?, 2);
+            }
+            Ok(())
+        })
+        .join()
+        .unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn polish_new_boxes_do_not_overlap() -> Result<()> {
+        let root = tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let host = Host::launch(&paths)?;
+        host.show_panel()?;
+        let panel = panel::window().unwrap();
+        // 安全：仅对当前测试 STA 的控制面板发送新建命令。
+        unsafe {
+            SendMessageW(panel, WM_COMMAND, Some(WPARAM(176)), Some(LPARAM(0)));
+        }
+        let b = store::load(&paths)?.base;
+        assert_eq!(b.boxes.len(), 2);
+        let first = box_bounds(&b.boxes[0].layout).unwrap().0;
+        let second = box_bounds(&b.boxes[1].layout).unwrap().0;
+        assert_eq!(first.overlap(&second), 0);
         Ok(())
     }
 

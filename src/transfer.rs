@@ -1,6 +1,8 @@
 //! 快捷方式移入事务及启动恢复。
 
 use crate::backup::{self, Decision, Failure, Job, Outcome};
+use crate::db::items::{Evidence, Import};
+use crate::db::operations::{Kind as OpKind, Operation, Phase as Step, checkpoint as crash};
 use crate::links::{self, Action, Identity};
 use crate::model::{Base, Item};
 use crate::session::Paths;
@@ -153,6 +155,7 @@ fn delete_verified(file: File) -> Result<()> {
 
 /// 拖出前保存身份和内容摘要，不持有会阻止资源管理器移动文件的锁。
 pub struct DragFile {
+    pub(crate) operation: Option<Operation>,
     pub path: PathBuf,
     pub(crate) item: Item,
     pub(crate) identity: Identity,
@@ -171,6 +174,7 @@ pub fn prepare_drag(paths: &Paths, item: &Item) -> Result<DragFile> {
     let file = lock_link(paths, &path)?;
     let (_, identity) = links::inspect_handle(&file, &path, false)?;
     Ok(DragFile {
+        operation: None,
         item: item.clone(),
         identity,
         hash: backup::digest(&file)?,
@@ -179,16 +183,37 @@ pub fn prepare_drag(paths: &Paths, item: &Item) -> Result<DragFile> {
     })
 }
 
+impl DragFile {
+    /// 调用 DoDragDrop 之前写意图。外部 Shell 不承诺返回目标路径，不据此猜测去向。
+    pub(crate) fn begin_drag(&mut self, p: &Paths) -> Result<()> {
+        self.operation = Some(Operation::begin(
+            p,
+            OpKind::Drag,
+            &self.item,
+            None,
+            &self.path,
+            None,
+            self.identity,
+            Some(&self.hash),
+        )?);
+        Ok(())
+    }
+}
+
 /// OLE 松手后先复查原路径。返回需要提示用户的异常或复制说明。
 pub fn finish_drag(
     paths: &Paths,
     base: &mut Base,
-    drag: DragFile,
+    mut drag: DragFile,
     ok: bool,
     effect: u32,
     performed: Option<u32>,
 ) -> Result<Option<String>> {
     use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE};
+    if drag.operation.is_none() {
+        drag.begin_drag(paths)?;
+    }
+    let op = drag.operation.as_ref().context("拖出日志缺失")?;
     let path = paths.checked_path(&store::item_path(paths, &drag.item))?;
     ensure!(path == drag.path, "拖出路径已变化");
     let exists = path.try_exists()?;
@@ -205,6 +230,7 @@ pub fn finish_drag(
     let optimized = (moving && (confirmed || performed == Some(DROPEFFECT_NONE.0)))
         || (ok && effect == DROPEFFECT_NONE.0 && confirmed);
     if !exists && !optimized {
+        op.set(Step::Review, Some("原件不在，Shell 效果不明确"))?;
         if let Some(item) = state.items.iter_mut().find(|i| i.id == drag.item.id) {
             item.missing = true;
         }
@@ -214,25 +240,35 @@ pub fn finish_drag(
     }
     if exists {
         if !ok {
+            op.set(Step::Cancelled, None)?;
             return Ok(None);
         }
         if effect == DROPEFFECT_COPY.0 && performed != Some(DROPEFFECT_MOVE.0) {
+            op.set(Step::Completed, Some("Shell 复制，保留原件"))?;
             return Ok(Some("目标执行了复制，盒内原件已保留。".into()));
         }
         if !moving || !confirmed {
+            op.set(Step::Review, Some("Shell 移除责任不明，已保留原件"))?;
             return Ok(Some(
                 "移动结果未得到双方确认，已保留盒内原件，请核对目标位置。".into(),
             ));
         }
-        return remove_stored(paths, base, &drag).map(|_| None);
+        return remove_stored(paths, base, &drag, op)
+            .inspect_err(|e| op.fail(e))
+            .map(|_| None);
     }
     let owner = state.id.clone();
-    commit_removal(paths, base, &owner, &drag.item.id, None)?;
+    commit_removal(paths, base, &owner, &drag.item.id, None, op)?;
     Ok(None)
 }
 
 /// 还原和普通移动共用此入口。调用方已核实目标，移除前独占复核原实体。
-pub(crate) fn remove_stored(paths: &Paths, base: &mut Base, drag: &DragFile) -> Result<()> {
+pub(crate) fn remove_stored(
+    paths: &Paths,
+    base: &mut Base,
+    drag: &DragFile,
+    op: &Operation,
+) -> Result<()> {
     let path = paths.checked_path(&store::item_path(paths, &drag.item))?;
     ensure!(path == drag.path, "来源路径已变化");
     let owner = base
@@ -254,7 +290,7 @@ pub(crate) fn remove_stored(paths: &Paths, base: &mut Base, drag: &DragFile) -> 
             && zone_digest(&path)? == drag.zone,
         "原件已被替换或改写，未移除，请核对两份文件"
     );
-    commit_removal(paths, base, &owner, &drag.item.id, Some(file))
+    commit_removal(paths, base, &owner, &drag.item.id, Some(file), op)
 }
 
 fn commit_removal(
@@ -263,18 +299,22 @@ fn commit_removal(
     owner: &str,
     id: &str,
     file: Option<File>,
+    op: &Operation,
 ) -> Result<()> {
     // 先提交索引，写入失败时普通移动的原件仍在；删除被拒时恢复旧版索引。
     let mut next = base.clone();
     next.remove_item(owner, id)?;
-    store::save(paths, &next)?;
+    store::save_with_records(paths, base, &next, |tx| op.mark(tx, Step::Indexed, None))?;
+    crash("before-cleanup");
     if let Some(file) = file
         && let Err(err) = delete_verified(file)
     {
-        store::save(paths, base).context("原件保留，恢复索引失败，请核对收纳区")?;
+        store::save_change(paths, &next, base).context("原件保留，恢复索引失败，请核对收纳区")?;
         return Err(err.context("移除被拒，已恢复原条目"));
     }
     *base = next;
+    crash("after-cleanup");
+    op.finish()?;
     Ok(())
 }
 
@@ -390,25 +430,23 @@ fn execute(
     decide: impl FnMut(&Failure<'_>) -> Decision,
     mut checkpoint: impl FnMut(Phase) -> Result<()>,
 ) -> Result<Report> {
-    let kind = base.box_by_id(box_id).context("目标盒不存在")?.kind;
+    let state = base.box_by_id(box_id).context("目标盒不存在")?;
+    let kind = state.kind;
+    // 在备份、生成链接和移动原件之前检查容量，批量拖入每一项都重新核对。
+    let slot = state.drop_slot(base.appearance.icon_dip, permissions.slot, false)?;
+    store::before_import(paths, base)?;
     let external = paths.external_mapping(input);
     if external || kind != crate::model::Kind::Legacy {
         let managed = !external && kind == crate::model::Kind::Managed;
-        ensure!(
-            if managed {
-                permissions.allow_move
-            } else {
-                permissions.allow_copy
-            },
-            "来源未授权所需操作"
-        );
         return crate::vault::insert(
             paths,
             base,
             box_id,
             input,
-            permissions.slot,
+            slot,
             managed,
+            permissions.allow_move,
+            permissions.allow_copy,
             decide,
         );
     }
@@ -439,39 +477,82 @@ fn execute(
         zone: zone_digest(source)?,
         moving,
         phase: Phase::Planned,
-        slot: permissions.slot,
+        slot,
     };
     drop(file);
     let dir = paths.checked_path(&paths.data.join("Journal"))?;
     fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{}.json", log.operation_id));
+    let item = log.item();
+    let dst = store::item_path(paths, &item);
+    let op = Operation::begin(
+        paths,
+        OpKind::Import,
+        &item,
+        Some(box_id),
+        job.original(),
+        Some(&dst),
+        log.identity,
+        Some(&log.sha256),
+    )?;
     log.record(&path, Phase::Planned)?;
     checkpoint(log.phase)?;
+    let mut saved_backup = None;
     let phase = match job.run(decide) {
         Outcome::BackedUp(record) => {
             ensure!(record.sha256 == log.sha256, "备份期间来源内容发生变化");
+            saved_backup = Some(record.path);
             Phase::BackedUp
         }
         Outcome::Skipped => Phase::Skipped,
         Outcome::Cancelled => {
+            op.set(Step::Cancelled, Some("用户取消备份"))?;
             fs::remove_file(path)?;
             bail!("已取消移入，原件保留");
         }
     };
     log.record(&path, phase)?;
+    op.backup(saved_backup.as_deref())?;
+    crash("backup");
     checkpoint(phase)?;
-    log.publish(paths, backup::copy_link)?;
+    if let Err(e) = log.publish(paths, |src, temp| {
+        backup::copy_link(src, temp)?;
+        op.target(&dst, links::inspect(paths, temp, false)?.1)
+    }) {
+        op.fail(&e);
+        return Err(e);
+    }
     log.record(&path, Phase::Published)?;
+    crash("published");
     checkpoint(log.phase)?;
 
     // 保持已发布实体只读锁至源移除结束。索引写失败时内存仍为旧版。
-    let item = log.item();
     let _target = log.verify(paths, &store::item_path(paths, &item), false)?;
+    op.set(Step::Verified, None)?;
+    let stored = links::inspect_handle(&_target, &store::item_path(paths, &item), false)?.1;
     let mut next = base.clone();
     next.box_mut(box_id)
         .context("目标盒已不存在")?
-        .insert_at(item, log.slot)?;
-    store::save(paths, &next)?;
+        .insert_at(item.clone(), log.slot)?;
+    // 在原件移除确认前只能记为复制。生成链接单独记录原始程序路径及实际保管名。
+    let evidence = Evidence {
+        item: &item,
+        source: job.original(),
+        action: if job.action == Action::CreateLink {
+            Import::Generated
+        } else {
+            Import::Copy
+        },
+        identity: stored,
+        directory: false,
+        hash: Some(&log.sha256),
+        backup: saved_backup.as_deref(),
+    };
+    store::save_with_records(paths, base, &next, |tx| {
+        evidence.record(tx)?;
+        op.mark(tx, Step::Indexed, None)
+    })?;
+    crash("indexed");
     *base = next;
     let mut report = Report {
         item_id: log.operation_id.clone(),
@@ -488,16 +569,31 @@ fn execute(
         match log.remove_original(paths, base) {
             Ok(()) => {
                 report.moved = true;
+                if let Err(error) = crate::db::delta::write(paths, |tx| {
+                    tx.execute(
+                        "UPDATE items SET import_action=? WHERE id=?",
+                        rusqlite::params![Import::Removed as i32, item.id],
+                    )?;
+                    Ok(())
+                }) {
+                    report.notice = Some(format!("原件已移除，动作待核对。{error:#}"));
+                    return Ok(report);
+                }
                 if let Err(err) = log.record(&path, Phase::Removed) {
                     report.notice = Some(format!("已移入，完成日志更新失败。{err}"));
                     return Ok(report);
                 }
+                crash("removed");
                 checkpoint(log.phase)?;
             }
             Err(err) => report.notice = Some(format!("已收纳，未移除原件，请核对两份文件。{err}")),
         }
     } else if report.notice.is_none() {
         report.notice = Some("来源仅允许复制，原件保留。".into());
+    }
+    if let Err(err) = op.set(Step::Completed, report.notice.as_deref()) {
+        report.notice = Some(format!("已收纳，日志待核对。{err:#}"));
+        return Ok(report);
     }
     if let Err(err) = fs::remove_file(path) {
         report.notice = Some(format!(
@@ -563,6 +659,9 @@ fn recover_one(
     } else {
         ensure!(log.phase != Phase::Planned, "缺少备份决策");
         let _file = log.verify(paths, &target, false)?;
+        // 新旧日志共享操作 ID。新日志已记录暂存身份时，即便内容相同也不能接收被替换的副本。
+        let identity = links::inspect_handle(&_file, &target, false)?.1;
+        crate::db::operations::verify_import(paths, id, &target, identity, &log.sha256)?;
         if let Some(existing) = indexed {
             ensure!(existing.name == log.name, "索引中的文件名不符");
         } else {
@@ -573,7 +672,9 @@ fn recover_one(
                 // 首次保存前中断时连盒 ID 都可能尚未落盘，归入待找回，避免重复提示。
                 store::add_orphans(&mut next, vec![item]);
             }
-            store::save(paths, &next)?;
+            store::save_with_records(paths, base, &next, |tx| {
+                crate::db::operations::recover_link(tx, id, identity, &log.sha256)
+            })?;
             *base = next;
         }
         // 只检查受信任的个人桌面直接子项，不按日志记录的任意路径访问来源。

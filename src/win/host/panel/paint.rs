@@ -31,9 +31,9 @@ struct Palette {
 fn palette() -> Palette {
     match MODE.get() {
         Theme::Dark => Palette {
-            bg: 0x111827,
-            card: 0x1c2536,
-            line: 0x303c51,
+            bg: 0x14171f,
+            card: 0x20242f,
+            line: 0x343947,
             ink: 0xf7f7fa,
             muted: 0xa7aeba,
             accent: 0x83b5ff,
@@ -41,14 +41,14 @@ fn palette() -> Palette {
             button: 0x216be8,
         },
         Theme::Light => Palette {
-            bg: 0xf6f6f8,
+            bg: 0xf5f6fa,
             card: 0xffffff,
             line: 0xe5e5ea,
             ink: 0x1d1d21,
-            muted: 0x63636c,
-            accent: 0x006bcf,
-            active: 0xdbeaff,
-            button: 0x006ccf,
+            muted: 0x606879,
+            accent: 0x0767d4,
+            active: 0xe0edff,
+            button: 0x086ddd,
         },
         Theme::Glass => Palette {
             bg: if ACRYLIC.get() { 0 } else { 0xf6f6f8 },
@@ -65,7 +65,7 @@ fn palette() -> Palette {
 // 浅色侧栏独立分层，深色与玻璃沿用各自的面板底色。
 fn sidebar(p: &Palette) -> u32 {
     if MODE.get() != Theme::Dark {
-        0xf0f1f6
+        0xeff1f7
     } else {
         p.card
     }
@@ -129,8 +129,12 @@ fn texture(h: HWND) {
     }
 }
 
+#[cfg(test)]
+thread_local! {pub(super) static BACKDROP_CALLS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
 /// 玻璃主题优先使用系统实时亚克力，关闭透明效果时使用静态柔光背景。
 pub(super) fn backdrop(h: HWND, theme: Theme) {
+    #[cfg(test)]
+    BACKDROP_CALLS.set(BACKDROP_CALLS.get() + 1);
     let dark = i32::from(theme == Theme::Dark);
     let glass = theme == Theme::Glass && crate::ui::appearance::effects_enabled();
     let kind = if glass {
@@ -205,6 +209,7 @@ pub(super) fn invalidate(h: HWND) {
 
 /// 所有尺寸随当前对话框字体缩放，避免跨屏后出现按钮和文字错位。
 struct Canvas {
+    layered: bool,
     dc: HDC,
     scale: f32,
 }
@@ -294,7 +299,11 @@ impl Canvas {
                 DEFAULT_CHARSET,
                 Default::default(),
                 Default::default(),
-                CLEARTYPE_QUALITY,
+                if self.layered {
+                    ANTIALIASED_QUALITY
+                } else {
+                    CLEARTYPE_QUALITY
+                },
                 0,
                 face,
             );
@@ -353,12 +362,266 @@ pub(super) fn invalidate_values(h: HWND) {
     }
 }
 
+/// 透明底与不透明的文字、进度分开合成，深色主题保留高亮前景。
+pub(super) fn widget(
+    h: HWND,
+    dst: Option<HDC>,
+    reading: super::widgets::Reading,
+) -> anyhow::Result<()> {
+    use super::widgets::Reading;
+    let mut r = RECT::default();
+    // 安全：仅查询当前线程拥有的组件客户区。
+    unsafe {
+        GetClientRect(h, &mut r)?;
+    }
+    let (w, hgt) = (r.right, r.bottom);
+    let dark = MODE.get() == Theme::Dark;
+    let p = palette();
+    let blue = if dark { 0x64b4ff } else { 0x0075df };
+    let green = if dark { 0x43db8c } else { 0x21bd61 };
+    let bg = if dark { 0x1c222b } else { 0xeef3f8 };
+    let scale = w as f32 / 320.;
+    let mut rings = Vec::with_capacity(2);
+    super::super::surface::present(h, w, hgt, dst, |dc, buffer| {
+        let c = Canvas {
+            dc,
+            scale,
+            layered: true,
+        };
+        let area = |l, t, x, y| RECT {
+            left: c.px(l),
+            top: c.px(t),
+            right: c.px(x),
+            bottom: c.px(y),
+        };
+        // 安全：绘制只使用当前内存 DC，读取像素前同步完成所有 GDI 命令。
+        unsafe {
+            SetDCBrushColor(dc, rgb(bg));
+            FillRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
+        }
+        let mut ring = |x, y, label: &str, value: Option<u32>, color| {
+            rings.push((x, y, value.unwrap_or(0), color));
+            c.text(
+                area(x - 41, y - 26, x + 41, y - 4),
+                label,
+                13,
+                500,
+                p.ink,
+                DT_CENTER,
+                false,
+            );
+            let percent = value.map_or_else(|| "—".into(), |v| format!("{v}%"));
+            c.text(
+                area(x - 45, y - 5, x + 45, y + 29),
+                &percent,
+                25,
+                600,
+                p.ink,
+                DT_CENTER,
+                false,
+            );
+        };
+        match reading {
+            Reading::Clock(t) => {
+                let weekday = [
+                    "星期日",
+                    "星期一",
+                    "星期二",
+                    "星期三",
+                    "星期四",
+                    "星期五",
+                    "星期六",
+                ][t.wDayOfWeek as usize];
+                let day = (t.wHour as u32 * 60 + t.wMinute as u32) * 100 / 1440;
+                c.text(
+                    area(24, 35, 106, 66),
+                    &format!("{}月{}日", t.wMonth, t.wDay),
+                    14,
+                    600,
+                    p.ink,
+                    DT_LEFT,
+                    false,
+                );
+                c.text(
+                    area(106, 35, 174, 66),
+                    weekday,
+                    14,
+                    600,
+                    blue,
+                    DT_LEFT,
+                    false,
+                );
+                c.text(
+                    area(21, 60, 136, 121),
+                    &format!("{:02}:{:02}", t.wHour, t.wMinute),
+                    40,
+                    600,
+                    p.ink,
+                    DT_RIGHT,
+                    false,
+                );
+                c.text(
+                    area(137, 80, 176, 118),
+                    &format!(":{:02}", t.wSecond),
+                    21,
+                    500,
+                    p.ink,
+                    DT_LEFT,
+                    false,
+                );
+                ring(235, 82, "今日", Some(day), blue);
+            }
+            Reading::Meter(history) => {
+                let Some(last) = history.back() else { return };
+                for (x, label, percent, color) in [
+                    (86, "CPU", last.cpu, blue),
+                    (234, "内存", last.memory.map(|m| m.0), green),
+                ] {
+                    ring(x, 82, label, percent, color);
+                    let caption = if label == "CPU" {
+                        "最近 60 秒".to_owned()
+                    } else {
+                        last.memory.map_or_else(
+                            || "内存不可用".into(),
+                            |(_, used, total)| format!("{used:.1} / {total:.1} GiB"),
+                        )
+                    };
+                    c.text(
+                        area(x - 72, 177, x + 72, 205),
+                        &caption,
+                        12,
+                        500,
+                        p.ink,
+                        DT_CENTER,
+                        false,
+                    );
+                    // 横轴固定为最近一分钟，采样缺失则断开曲线。
+                    unsafe {
+                        let pen = CreatePen(PS_SOLID, c.px(2), rgb(color));
+                        if !pen.is_invalid() {
+                            let old = SelectObject(dc, pen.into());
+                            let mut connected = false;
+                            for entry in &history {
+                                let v = if label == "CPU" {
+                                    entry.cpu
+                                } else {
+                                    entry.memory.map(|m| m.0)
+                                };
+                                let Some(v) = v else {
+                                    connected = false;
+                                    continue;
+                                };
+                                let dx =
+                                    last.at.duration_since(entry.at).as_secs_f32() * 112. / 60.;
+                                let xx = c.px(x + 56) - (dx * scale).round() as i32;
+                                let yy = c.px(174) - (v as f32 * 0.29 * scale).round() as i32;
+                                if connected {
+                                    let _ = LineTo(dc, xx, yy);
+                                } else {
+                                    let _ = MoveToEx(dc, xx, yy, None);
+                                }
+                                connected = true;
+                            }
+                            SelectObject(dc, old);
+                            let _ = DeleteObject(pen.into());
+                        }
+                    }
+                }
+            }
+        }
+        let pixels = buffer.pixels();
+        let alpha = if dst.is_some() {
+            255
+        } else if dark {
+            190
+        } else {
+            158
+        };
+        let base = premultiply(bg, alpha);
+        let radius = c.px(18);
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            let (x, y) = (i as i32 % w, i as i32 / w);
+            let dx = radius - x.min(w - 1 - x);
+            let dy = radius - y.min(hgt - 1 - y);
+            *pixel = if dx > 0 && dy > 0 && dx * dx + dy * dy > radius * radius {
+                0
+            } else if *pixel & 0xffffff == bg {
+                base
+            } else {
+                // GDI 已按实色底混合字缘。去掉透出桌面的那部分底色，避免白边和彩边。
+                let contrast = |shift: u32| ((*pixel >> shift) & 255).abs_diff((bg >> shift) & 255);
+                let coverage = contrast(0).max(contrast(8)).max(contrast(16)).min(205);
+                let remove = (255 - alpha) * (205 - coverage) / 205;
+                let channel = |shift: u32| {
+                    let fg = ((*pixel >> shift) & 255)
+                        .saturating_sub(((bg >> shift) & 255) * remove / 255);
+                    fg.min(255 - remove) << shift
+                };
+                ((255 - remove) << 24) | channel(16) | channel(8) | channel(0)
+            };
+        }
+        for (x, y, value, color) in rings {
+            progress_ring(pixels, w, scale, x, y, value, color);
+        }
+    })
+}
+
+/// 分层窗口要求颜色通道预乘透明度。
+fn premultiply(rgb: u32, a: u32) -> u32 {
+    let channel = |shift: u32| (((rgb >> shift) & 255) * a / 255) << shift;
+    (a << 24) | channel(16) | channel(8) | channel(0)
+}
+
+/// 用到圆弧的距离计算边缘覆盖率，起止均为圆头，零值只绘制底轨。
+fn progress_ring(
+    pixels: &mut [u32],
+    width: i32,
+    scale: f32,
+    x: i32,
+    y: i32,
+    percent: u32,
+    color: u32,
+) {
+    use std::f32::consts::TAU;
+    let angle = TAU * percent.min(100) as f32 / 100.;
+    let (cx, cy) = (x as f32 * scale, y as f32 * scale);
+    let radius = 48. * scale;
+    let half = 4. * scale;
+    let (ex, ey) = (radius * angle.sin(), -radius * angle.cos());
+    let extent = (radius + half + 1.).ceil() as i32;
+    let height = pixels.len() as i32 / width;
+    for yy in (cy as i32 - extent).max(0)..(cy as i32 + extent + 1).min(height) {
+        for xx in (cx as i32 - extent).max(0)..(cx as i32 + extent + 1).min(width) {
+            let (dx, dy) = (xx as f32 + 0.5 - cx, yy as f32 + 0.5 - cy);
+            let dist = ((dx * dx + dy * dy).sqrt() - radius).abs();
+            if dist >= half + 0.5 {
+                continue;
+            }
+            let mask = if percent == 0 {
+                0.
+            } else if dx.atan2(-dy).rem_euclid(TAU) <= angle {
+                1.
+            } else {
+                let cap = dx.hypot(dy + radius).min((dx - ex).hypot(dy - ey));
+                (half + 0.5 - cap).clamp(0., 1.)
+            };
+            let a = ((half + 0.5 - dist).min(1.) * (48. + 207. * mask)) as u32;
+            let pixel = &mut pixels[(yy * width + xx) as usize];
+            let under = *pixel;
+            *pixel = premultiply(color, a)
+                + (premultiply(under, 255 - a) & 0xffffff)
+                + (((under >> 24) * (255 - a) / 255) << 24);
+        }
+    }
+}
+
 /// 绘制分栏、分组标题和当前选中盒，标题栏与设置区共用背景。
 pub(super) fn background(h: HWND, w: WPARAM) {
     unsafe {
         let dc = HDC(w.0 as _);
         let saved = SaveDC(dc);
         let c = Canvas {
+            layered: false,
             dc,
             scale: windows::Win32::UI::HiDpi::GetDpiForWindow(h) as f32 / 96.,
         };
@@ -372,6 +635,7 @@ pub(super) fn background(h: HWND, w: WPARAM) {
         c.block(rect(0, 0, 480, 30), p.card, p.card, 0);
         c.block(rect(0, 30, 112, 252), sidebar(&p), sidebar(&p), 0);
         c.block(rect(111, 30, 112, 252), p.line, p.line, 0);
+        c.block(rect(7, 214, 105, 215), p.line, p.line, 0);
         let mut divider = rect(0, 30, 480, 31);
         divider.bottom = divider.top + 1;
         c.block(divider, p.line, p.line, 0);
@@ -399,6 +663,7 @@ pub(super) fn background(h: HWND, w: WPARAM) {
                 .map_or(("收纳盒", "请选择收纳盒"), |(n, t)| {
                     (*t, n.as_str())
                 }),
+            230 => ("桌面工具", "插件中心"),
             170 => ("收纳管理", "归档"),
             172 => ("应用信息", "关于"),
             173 => ("收纳管理", "新建收纳盒"),
@@ -415,7 +680,16 @@ pub(super) fn background(h: HWND, w: WPARAM) {
             false,
         );
         c.text(
-            rect(124, 43, if tab == 190 { 239 } else { 420 }, 60),
+            rect(
+                124,
+                43,
+                match tab {
+                    190 => 239,
+                    171 => 305,
+                    _ => 420,
+                },
+                60,
+            ),
             title,
             24,
             700,
@@ -479,6 +753,106 @@ pub(super) fn background(h: HWND, w: WPARAM) {
             "暂无收纳盒".to_string()
         };
         match tab {
+            230 => {
+                let count = (0..2).filter(|&i| super::widgets::enabled(i)).count();
+                c.text(
+                    rect(130, 64, 330, 78),
+                    "内置插件",
+                    14,
+                    600,
+                    p.accent,
+                    DT_LEFT,
+                    false,
+                );
+                c.text(
+                    rect(330, 64, 458, 78),
+                    &format!("已启用 {count} / 2"),
+                    12,
+                    500,
+                    p.muted,
+                    DT_RIGHT,
+                    false,
+                );
+                c.block(rect(124, 79, 466, 80), p.line, p.line, 0);
+                c.block(rect(124, 79, 169, 80), p.button, p.button, 1);
+                for (i, y, title, desc, meta, glyph) in [
+                    (
+                        0,
+                        84,
+                        "桌面时钟",
+                        "显示本地时间、星期和今天的进度。",
+                        "每秒刷新    ·    使用系统时间",
+                        "\u{e917}",
+                    ),
+                    (
+                        1,
+                        150,
+                        "性能监控",
+                        "显示 CPU、内存占用和最近 60 秒的变化。",
+                        "每 2 秒刷新    ·    只读系统指标",
+                        "\u{e9d9}",
+                    ),
+                ] {
+                    card(y, y + 59);
+                    let tile = rect(134, y + 14, 170, y + 45);
+                    let (fill, ink) = if i == 0 {
+                        (p.active, p.accent)
+                    } else if MODE.get() == Theme::Dark {
+                        (0x163e39, 0x61d9b3)
+                    } else {
+                        (0xdaf5ec, 0x087960)
+                    };
+                    c.block(tile, fill, fill, 13);
+                    if i == 0 {
+                        // 用同心圆和两根指针绘制时钟，避免系统图标字体缺字。
+                        let x = (tile.left + tile.right) / 2;
+                        let y = (tile.top + tile.bottom) / 2;
+                        let radius = c.px(13);
+                        let pen = CreatePen(PS_SOLID, c.px(2), rgb(ink));
+                        if !pen.is_invalid() {
+                            let old = SelectObject(dc, pen.into());
+                            let brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                            let _ = Ellipse(dc, x - radius, y - radius, x + radius, y + radius);
+                            let _ = MoveToEx(dc, x, y - c.px(8), None);
+                            let _ = LineTo(dc, x, y);
+                            let _ = LineTo(dc, x + c.px(6), y + c.px(3));
+                            SelectObject(dc, brush);
+                            SelectObject(dc, old);
+                            let _ = DeleteObject(pen.into());
+                        }
+                    } else {
+                        c.text(tile, glyph, 28, 400, ink, DT_CENTER, true);
+                    }
+                    c.text(
+                        rect(182, y + 8, 378, y + 24),
+                        title,
+                        17,
+                        700,
+                        p.ink,
+                        DT_LEFT,
+                        false,
+                    );
+                    c.text(
+                        rect(182, y + 24, 392, y + 37),
+                        desc,
+                        13,
+                        400,
+                        p.ink,
+                        DT_LEFT,
+                        false,
+                    );
+                    c.text(
+                        rect(182, y + 39, 392, y + 51),
+                        meta,
+                        11,
+                        400,
+                        p.muted,
+                        DT_LEFT,
+                        false,
+                    );
+                }
+                hint(224, "启用后在桌面空位显示，可拖动位置。停用后停止刷新。");
+            }
             190 => super::detail::CURRENT.with_borrow(|v| {
                 let Some(d) = v else { return };
                 card(65, 101);
@@ -538,8 +912,8 @@ pub(super) fn background(h: HWND, w: WPARAM) {
                     false,
                 );
                 c.text(
-                    rect(163, 108, 395, 120),
-                    "双击打开，按 Delete 移除",
+                    rect(163, 108, 278, 120),
+                    "双击打开，Delete 移除",
                     11,
                     400,
                     p.muted,
@@ -811,7 +1185,7 @@ pub(super) fn background(h: HWND, w: WPARAM) {
             }
             _ => {
                 card(63, 163);
-                heading(67, "外观皮肤");
+                heading(67, "主题与外观");
                 let theme = match MODE.get() {
                     Theme::Light => "清透雅致",
                     Theme::Dark => "暗黑曜石",
@@ -820,17 +1194,16 @@ pub(super) fn background(h: HWND, w: WPARAM) {
                 hint(77, &format!("当前风格：{theme}"));
                 c.text(
                     rect(130, 129, 400, 139),
-                    "编辑页跟随透明度",
+                    "面板跟随透明度",
                     11,
                     600,
                     p.ink,
                     DT_LEFT,
                     false,
                 );
-                hint(137, "开启后，控制面板会随桌面盒子的不透明度变化");
-                hint(148, "恢复当前主题的三项不透明度默认值");
+                hint(139, "让控制面板与收纳盒使用相同的透明度设置");
                 card(166, 197);
-                heading(171, "快速呼出面板");
+                heading(171, "快捷键");
                 hint(181, "使用全局快捷键临时唤出桌面收纳盒");
                 c.block(rect(360, 169, 459, 184), p.active, p.active, 8);
                 c.text(
@@ -847,17 +1220,14 @@ pub(super) fn background(h: HWND, w: WPARAM) {
                     false,
                 );
                 card(201, 287);
-                heading(205, "桌面盒子布局");
-                hint(
-                    216,
-                    "使用三个独立档位备份当前盒子的位置和尺寸，并可随时恢复",
-                );
+                heading(205, "布局预设");
+                hint(216, "保存当前的位置和尺寸，随时切换布局");
                 for (i, value) in super::SLOTS.get().iter().enumerate() {
                     let y = 227 + 19 * i as i32;
                     c.block(rect(130, y, 459, y + 15), sidebar(&p), p.line, 8);
                     c.text(
                         rect(135, y, 242, y + 15),
-                        &format!("备份槽位 {}", i + 1),
+                        &format!("布局 {}", i + 1),
                         12,
                         500,
                         p.ink,
@@ -967,6 +1337,7 @@ pub(super) fn slider(info: &windows::Win32::UI::Controls::NMCUSTOMDRAW) {
         let dc = info.hdc;
         let saved = SaveDC(dc);
         let c = Canvas {
+            layered: false,
             dc,
             scale: windows::Win32::UI::HiDpi::GetDpiForWindow(h) as f32 / 96.,
         };
@@ -1042,6 +1413,7 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
     unsafe {
         let saved = SaveDC(dc);
         let c = Canvas {
+            layered: false,
             dc,
             scale: windows::Win32::UI::HiDpi::GetDpiForWindow(item.hwndItem) as f32 / 96.,
         };
@@ -1053,7 +1425,7 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
         // 自绘控件先补齐所在分区底色，圆角之外不露白边。
         let base = if id == 191 && p.bg != 0 {
             p.bg
-        } else if matches!(id, 103 | 104 | 170..=173 |160..=165) {
+        } else if matches!(id, 103 | 104 | 170..=173 |160..=165 |230) {
             sidebar(&p)
         } else {
             p.card
@@ -1361,9 +1733,19 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
                 }
             }),
 
-            118 | 137 | 160..=165 | 170..=172 | 174 | 176..=178 | 180..=185 | 188 | 214..=216 => {
+            118
+            | 137
+            | 160..=165
+            | 170..=172
+            | 174
+            | 176..=178
+            | 180..=185
+            | 188
+            | 206..=208
+            | 214..=216
+            | 230..=233 => {
                 // 底部导航遵循当前页的选中状态，布局行保持浅色底。
-                let nav = (170..=172).contains(&id);
+                let nav = (170..=172).contains(&id) || id == 230;
                 let on = super::TAB.get() == id as i32;
                 let hot = selected || item.itemState.0 & ODS_HOTLIGHT.0 != 0;
                 let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
@@ -1372,7 +1754,10 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
                     (183, true) => "未配置网站",
                     _ => caption.as_str(),
                 };
-                let solid = matches!(id, 174 | 176 | 177 | 181 | 182 | 188 | 216) && !disabled;
+                let solid = (matches!(id, 174 | 176 | 177 | 181 | 182 | 188 | 207 | 216)
+                    || (matches!(id, 231 | 232) && !super::widgets::enabled((id - 231) as usize)))
+                    && !disabled;
+                let secondary = matches!(id, 206 | 231 | 232 | 233 | 208) && !solid;
                 let fill = if solid {
                     p.button
                 } else if on || hot {
@@ -1391,12 +1776,31 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
                 } else {
                     p.muted
                 };
-                c.block(r, fill, if on { p.accent } else { fill }, 9);
+                c.block(
+                    r,
+                    fill,
+                    if on {
+                        p.accent
+                    } else if secondary {
+                        p.line
+                    } else {
+                        fill
+                    },
+                    9,
+                );
                 if nav {
                     c.text(
-                        RECT { right: px(23), ..r },
-                        ["\u{e7b8}", "\u{e713}", "\u{e946}"][(id - 170) as usize],
-                        14,
+                        RECT {
+                            bottom: mid + px(4),
+                            ..r
+                        },
+                        match id {
+                            230 => "\u{e74c}",
+                            170 => "\u{e7b8}",
+                            171 => "\u{e713}",
+                            _ => "\u{e946}",
+                        },
+                        17,
                         400,
                         color,
                         DT_CENTER,
@@ -1405,11 +1809,11 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
                 }
                 c.text(
                     RECT {
-                        left: if nav { px(18) } else { 0 },
+                        top: if nav { mid + px(1) } else { r.top },
                         ..r
                     },
                     &caption,
-                    if id == 118 { 10 } else { 11 },
+                    if id == 118 { 10 } else { 12 },
                     if on || solid { 600 } else { 400 },
                     color,
                     DT_CENTER,
@@ -1543,7 +1947,11 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
                         tile,
                         9,
                     );
-                    let glyph = if desc.contains("圆形") {
+                    let glyph = if desc.contains("原路径") {
+                        "\u{e71b}"
+                    } else if desc.contains("生成链接") || desc.contains("快捷方式") {
+                        "\u{e8a7}"
+                    } else if desc.contains("圆形") {
                         "\u{ea3a}"
                     } else {
                         "\u{e7b8}"
@@ -1729,6 +2137,7 @@ pub(super) fn floating(h: HWND, w: WPARAM) {
         let saved = SaveDC(dc);
         let p = palette();
         let c = Canvas {
+            layered: false,
             dc,
             scale: windows::Win32::UI::HiDpi::GetDpiForWindow(h) as f32 / 96.,
         };

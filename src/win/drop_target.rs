@@ -367,17 +367,19 @@ impl Target_Impl {
             panel_mark(effect != DROPEFFECT_NONE);
             return effect;
         }
-        highlight(&self.id, effect != DROPEFFECT_NONE);
-        // 外部快捷方式也显示准确落点，松手仍会重新计算。
-        mark(
-            &self.id,
-            if effect != DROPEFFECT_NONE {
-                host::insertion(&self.id, pt).map(|(_, r)| r)
-            } else {
-                None
-            },
-        );
-        effect
+        // 无效落点同时取消拖影反馈、整盒高亮和虚线框。
+        let position = if effect != DROPEFFECT_NONE {
+            host::insertion(&self.id, pt).map(|(_, r)| r)
+        } else {
+            None
+        };
+        highlight(&self.id, position.is_some());
+        mark(&self.id, position);
+        if position.is_some() {
+            effect
+        } else {
+            DROPEFFECT_NONE
+        }
     }
 
     fn clear(&self) {
@@ -431,6 +433,14 @@ impl IDropTarget_Impl for Target_Impl {
             let Ok(inputs) = files(data) else {
                 return DROPEFFECT_NONE;
             };
+            // 外部项目会增加条目数。满格时详情页与盒窗都不能接受拖入。
+            if base.box_by_id(&self.id).is_none_or(|state| {
+                state
+                    .drop_slot(base.appearance.icon_dip, None, false)
+                    .is_err()
+            }) {
+                return DROPEFFECT_NONE;
+            }
             self.allowed.set(allowed);
             // 按盒类型协商来源授权，映射盒绝不请求移动。
             let available = preview(&paths, &inputs);
@@ -440,7 +450,14 @@ impl IDropTarget_Impl for Target_Impl {
                     DROPEFFECT_COPY | DROPEFFECT_LINK
                 }
                 Some(crate::model::Kind::Mapped) => DROPEFFECT_COPY | DROPEFFECT_LINK,
-                Some(crate::model::Kind::Managed) => DROPEFFECT_MOVE,
+                Some(crate::model::Kind::Managed) => {
+                    // 公共桌面项目只能协商复制，实际提交时仍逐项核验路径和权限。
+                    if inputs.iter().all(|path| public_source(&paths, path)) {
+                        DROPEFFECT_COPY
+                    } else {
+                        DROPEFFECT_MOVE | DROPEFFECT_COPY
+                    }
+                }
                 _ => available,
             };
             self.preview.set(if available == DROPEFFECT_NONE {
@@ -534,6 +551,19 @@ impl IDropTarget_Impl for Target_Impl {
                 }
                 return DROPEFFECT_MOVE;
             }
+            // 面板没有格子坐标；盒窗落点无效时必须拒绝，不能回退到无位置追加。
+            let slot = if self.panel {
+                None
+            } else {
+                let Some((slot, _)) = host::insertion(&self.id, pt) else {
+                    if let Some(helper) = image {
+                        // 安全：当前 STA 持有本次拖影，拒绝落点时结束预览。
+                        let _ = unsafe { helper.DragLeave() };
+                    }
+                    return DROPEFFECT_NONE;
+                };
+                Some(slot)
+            };
             let result = if drop_source::claims(data) {
                 DROPEFFECT_NONE
             } else {
@@ -541,11 +571,7 @@ impl IDropTarget_Impl for Target_Impl {
                     &self.id,
                     data,
                     granted,
-                    if self.panel {
-                        None
-                    } else {
-                        host::insertion(&self.id, pt).map(|(slot, _)| slot)
-                    },
+                    slot,
                     crate::ui::appearance::backup_decision,
                 ) {
                     Ok(effect) => effect,
@@ -594,6 +620,13 @@ fn pump(quit: &mut Option<i32>) {
     }
 }
 
+/// 协商和确认提示共用同一公共桌面边界，不能把子目录误判为允许移动。
+fn public_source(paths: &Paths, path: &std::path::Path) -> bool {
+    shell_path(path).is_ok_and(|p| {
+        shell_path(&paths.public_desktop).is_ok_and(|root| crate::session::within(&p, &root))
+    })
+}
+
 /// 同步完成一次 Drop。文件工作线程按原顺序提交，UI 线程负责决策、更新计数和回写结果。
 fn receive(
     id: &str,
@@ -603,7 +636,7 @@ fn receive(
     mut decide: impl FnMut(&Failure<'_>) -> Decision,
 ) -> Result<DROPEFFECT> {
     // 在调用可能重入的 GetData 前占用整个 STA 的移入入口。
-    if BUSY.replace(true) {
+    if host::restore_busy() || BUSY.replace(true) {
         return Ok(DROPEFFECT_NONE);
     }
     let _guard = ImportGuard;
@@ -615,12 +648,14 @@ fn receive(
         anyhow::bail!("请分开拖入预览样例和外部项目，以免误移动");
     }
     if !external
+        && granted.contains(DROPEFFECT_MOVE)
+        && inputs.iter().any(|p| !public_source(&paths, p))
         && base
             .box_by_id(id)
             .is_some_and(|b| b.kind == crate::model::Kind::Managed)
     {
         if !crate::ui::boxes::confirm_action(&format!(
-            "将 {} 项移入普通收纳盒？原件会离开原位置。若要保留原位置，请取消并选择映射收纳盒。\n{}",
+            "将 {} 项收纳到普通盒？公共桌面项目只复制，其他获准移动的原件会离开原位置。\n{}",
             inputs.len(),
             inputs
                 .iter()
@@ -879,6 +914,43 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn db06_public_managed_ole() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let mut base = Base::default();
+        base.boxes[0].kind = crate::model::Kind::Managed;
+        store::save(&paths, &base)?;
+        let host = Host::launch(&paths)?;
+        let hwnd = host.hwnd(WindowId(1)).unwrap();
+        let target = TARGETS.with_borrow(|t| t[&(hwnd.0 as usize)].clone());
+        let input = paths.public_desktop.join("公共.url");
+        fs::write(&input, b"keep")?;
+        let data = data_object(std::slice::from_ref(&input))?;
+        for (allowed, expected) in [
+            (DROPEFFECT_MOVE, DROPEFFECT_NONE),
+            (DROPEFFECT_COPY | DROPEFFECT_MOVE, DROPEFFECT_COPY),
+        ] {
+            let mut effect = allowed;
+            // 安全：测试宿主在当前 STA 持有目标和样例数据对象，仅提交隔离链接。
+            unsafe {
+                target.DragEnter(&data, MODIFIERKEYS_FLAGS(0), POINTL::default(), &mut effect)?;
+                assert_eq!(effect, expected);
+                effect = allowed;
+                target.Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL::default(), &mut effect)?;
+                assert_eq!(effect, expected);
+            }
+            assert_eq!(fs::read(&input)?, b"keep");
+        }
+        let loaded = store::load(&paths)?.base;
+        assert_eq!(loaded.boxes[0].items.len(), 1);
+        assert_eq!(
+            fs::read(store::item_path(&paths, &loaded.boxes[0].items[0]))?,
+            b"keep"
+        );
+        Ok(())
+    }
+
     /// 拖入映射盒的桌面快捷方式不应被移动或复制。
     #[test]
     fn r11_mapping_ole() -> Result<()> {
@@ -954,6 +1026,87 @@ mod tests {
         assert_eq!(fs::read(&inputs[1])?, b"original");
         assert_eq!(fs::read(&inputs[2])?, b"inside");
         assert_eq!(crate::backup::scan(&paths, &paths.backup)?.0.len(), 4);
+        Ok(())
+    }
+
+    /// 固定两行五列时，第二行合法，底部留白即使停留也不能作为第三行。
+    #[test]
+    fn fix_grid_third_row() -> Result<()> {
+        use windows::Win32::{
+            Foundation::POINT, Graphics::Gdi::ClientToScreen, UI::HiDpi::GetDpiForWindow,
+        };
+        let root = tempfile::tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let mut base = Base::default();
+        base.appearance.icon_dip = 40;
+        let b = &mut base.boxes[0];
+        b.fixed_grid = true;
+        b.layout.width = 396;
+        b.layout.height = 208;
+        let id = b.id.clone();
+        for n in 0..10 {
+            base.add_item(&id, &format!("{n}.url"))?;
+        }
+        let item = &base.boxes[0].items[0];
+        store::save(&paths, &base)?;
+        let host = Host::launch(&paths)?;
+        let hwnd = host.hwnd(WindowId(1)).unwrap();
+        let target = TARGETS.with_borrow(|t| t[&(hwnd.0 as usize)].clone());
+        let token = *uuid::Uuid::new_v4().as_bytes();
+        let data = drop_source::package(token, None)?;
+        let _active = drop_source::ActiveDrag::begin(&item.id, &data, token)?;
+        // 安全：只向本次隔离 STA 注册的目标发送内部拖放消息。
+        unsafe {
+            let dpi = GetDpiForWindow(hwnd) as i32;
+            let mut point = POINT {
+                x: 44 * dpi / 96,
+                y: 194 * dpi / 96,
+            };
+            assert!(ClientToScreen(hwnd, &mut point).as_bool());
+            let pt = POINTL {
+                x: point.x,
+                y: point.y,
+            };
+            let mut effect = DROPEFFECT_MOVE;
+            target.DragEnter(&data, MODIFIERKEYS_FLAGS(0), pt, &mut effect)?;
+            assert_eq!(host::insertion(&id, &pt).unwrap().0, 5);
+            let footer = POINTL {
+                x: pt.x,
+                y: pt.y + 10 * dpi / 96,
+            };
+            target.DragOver(MODIFIERKEYS_FLAGS(0), footer, &mut effect)?;
+            assert_eq!(effect, DROPEFFECT_NONE);
+            assert!(line(&id).is_none());
+            effect = DROPEFFECT_MOVE;
+            target.Drop(&data, MODIFIERKEYS_FLAGS(0), footer, &mut effect)?;
+            assert_eq!(effect, DROPEFFECT_NONE);
+        }
+        let loaded = store::load(&paths)?.base;
+        assert_eq!(loaded.boxes[0].items[0].id, item.id);
+        assert!(loaded.boxes[0].items.iter().all(|it| it.slot.is_none()));
+        drop(_active);
+        let source = paths.desktop.join("保留.url");
+        fs::write(&source, b"keep")?;
+        let external = data_object(std::slice::from_ref(&source))?;
+        // 安全：同一 STA 上向已注册的隔离盒发送外部样例，拒绝后不能产生文件操作。
+        unsafe {
+            let mut effect = DROPEFFECT_MOVE | DROPEFFECT_COPY;
+            target.DragEnter(
+                &external,
+                MODIFIERKEYS_FLAGS(0),
+                POINTL::default(),
+                &mut effect,
+            )?;
+            assert_eq!(effect, DROPEFFECT_NONE);
+            target.DragLeave()?;
+        }
+        assert!(
+            crate::transfer::import(&paths, &mut base, &id, &source, true, true, |_| {
+                Decision::Cancel
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(source)?, b"keep");
         Ok(())
     }
 

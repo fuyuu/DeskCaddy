@@ -152,7 +152,7 @@ impl Tray {
             let menu = CreatePopupMenu().ok()?;
             let _ = AppendMenuW(menu, MF_STRING, CMD_PANEL, w!("控制面板…"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_NEW, w!("新建收纳盒"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_RESTORE_ALL, w!("全部还原到桌面…"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_RESTORE_ALL, w!("全部还原…"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_RECOVER, w!("从备份找回…"));
             let state = if resident {
                 MF_STRING | MF_CHECKED

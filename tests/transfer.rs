@@ -40,9 +40,9 @@ fn p06_store_recovers_previous_and_orphans() -> Result<()> {
     b.boxes[0].name = "开发 工具".into();
     b.boxes[0].layout.x = -125;
     b.boxes[0].layout.collapsed = true;
-    store::save(&p, &b)?;
-    b.boxes[0].name = "下一版".into();
-    store::save(&p, &b)?;
+    // 手工构造旧格式，切换后保存入口不再生成旧 JSON。
+    let bytes = serde_json::to_vec(&serde_json::json!({"schema":2,"base":b}))?;
+    fs::write(p.data.join("state.json.bak"), &bytes)?;
     let state = p.data.join("state.json");
     fs::write(&state, "{")?;
     let orphan = p.data.join("Items").join(model::id());
@@ -56,6 +56,9 @@ fn p06_store_recovers_previous_and_orphans() -> Result<()> {
     assert_eq!(loaded.base.boxes[1].name, "待找回");
     assert_eq!(loaded.base.boxes[1].items.len(), 1);
     // 即使还有可读的备份，也不可覆盖新版本配置。
+    let (_future, p, _) = isolated()?;
+    let state = p.data.join("state.json");
+    fs::write(p.data.join("state.json.bak"), &bytes)?;
     fs::write(&state, br#"{"schema":999}"#)?;
     assert!(store::load(&p)?.read_only);
     assert!(store::save(&p, &b).is_err());
@@ -67,7 +70,7 @@ fn p06_store_recovers_previous_and_orphans() -> Result<()> {
 fn p06_store_invalid_replacement_and_duplicate() -> Result<()> {
     let (_tmp, p, mut b) = isolated()?;
     store::save(&p, &b)?;
-    let state = p.data.join("state.json");
+    let state = p.database()?;
     let old = fs::read(&state)?;
     let blocked = fs::OpenOptions::new()
         .read(true)
@@ -183,7 +186,10 @@ fn p14_recover_locked_source_and_unwritable_index() -> Result<()> {
     let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&src)?;
     assert!(ingest(&p, &mut b, &src).is_err());
     drop(lock);
-    fs::create_dir(p.data.join("state.json"))?;
+    let _blocked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(p.database()?)?;
     assert!(ingest(&p, &mut b, &src).is_err());
     assert_eq!(fs::read(&src)?, b"source");
     assert!(b.boxes[0].items.is_empty());
@@ -305,15 +311,24 @@ fn p20_restore_resume_after_index_failure() -> Result<()> {
     let lock = fs::OpenOptions::new()
         .read(true)
         .share_mode(0)
-        .open(p.data.join("state.json"))?;
+        .open(p.database()?)?;
     let before = b.clone();
     assert!(restore::delete_box(&p, &mut b, &id, Some(&other)).is_err());
     assert_eq!(b, before);
+    // 主库完全锁定时无法记录意图，必须在发布前停止。
+    assert!(restore::one(&p, &mut b, &item.id).is_err());
+    assert_eq!(b, before);
+    assert!(!source.exists());
+    drop(lock);
+    // 仅阻止索引删除，确保仍覆盖发布后提交失败及重试复用目标。
+    let raw = rusqlite::Connection::open(p.database()?)?;
+    raw.execute_batch("CREATE TRIGGER block_delete BEFORE DELETE ON items BEGIN SELECT RAISE(ABORT,'索引锁定'); END")?;
     assert!(restore::one(&p, &mut b, &item.id).is_err());
     assert_eq!(b, before);
     assert_eq!(fs::read(&source)?, b"entry");
     assert_eq!(fs::read(&stored)?, b"entry");
-    drop(lock);
+    raw.execute_batch("DROP TRIGGER block_delete")?;
+    drop(raw);
     b = store::load(&p)?.base;
     assert_eq!(restore::one(&p, &mut b, &item.id)?, source);
     assert_eq!(fs::read_dir(&p.desktop)?.count(), 1);
@@ -478,10 +493,11 @@ mod recovery {
         }
         // 两端均使用规范化的隔离根，避免 Windows 将别名视为跨卷。
         fs::rename(&p.data, p.root().join("不可用"))?;
-        let broken = fs::read_dir(&p.backup)?
-            .next()
-            .unwrap()?
-            .path()
+        // Database 为数据库快照目录，损坏样本只选已发布的文件备份。
+        let broken = backup::scan(&p, &p.backup)?.0[0]
+            .path
+            .parent()
+            .unwrap()
             .join("record.json");
         let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&broken)?)?;
         record["name"] = "../重名.url".into();
@@ -510,7 +526,7 @@ mod recovery {
         for n in 1..=4 {
             ingest(&p, &mut b, &link(&p.desktop, "版本.url", &[n]))?;
         }
-        let state = fs::read(p.data.join("state.json"))?;
+        let state = fs::read(p.database()?)?;
         let (records, _) = backup::scan(&p, &alt)?;
         let invalid = records[0].path.parent().unwrap().join("record.json");
         let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&invalid)?)?;
@@ -532,7 +548,7 @@ mod recovery {
         assert_eq!(fs::read(&report.saved[0])?, expected);
         assert_eq!(fs::read(&good[0].path)?, expected);
         assert_eq!(fs::read_dir(&p.desktop)?.count(), 1);
-        assert_eq!(fs::read(p.data.join("state.json"))?, state);
+        assert_eq!(fs::read(p.database()?)?, state);
         assert_eq!(store::load(&p)?.base, b);
         let mut forged = good[0].clone();
         forged.path = good[1].path.clone();
@@ -586,7 +602,11 @@ fn r11_cancel_and_reconcile() -> Result<()> {
         fs::read(p.backup.join(format!("Files-{id}")).join("原件.txt"))?,
         b"before"
     );
-    store::save(&p, &old)?;
+    assert!(store::save(&p, &old).is_err());
+    // 单独注入索引缺行，继续覆盖从 entry.json 恢复的旧用例。
+    let raw = rusqlite::Connection::open(p.database()?)?;
+    assert_eq!(raw.execute("DELETE FROM items WHERE id=?", [&id])?, 1);
+    drop(raw);
     for _ in 0..2 {
         let saved = store::load(&p)?.base;
         assert_eq!(saved.boxes[0].items.len(), 1);

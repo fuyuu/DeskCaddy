@@ -17,7 +17,7 @@ const DESKTOP: &str = "Desktop";
 const PUBLIC_DESKTOP: &str = "PublicDesktop";
 /// 文档目录名，备份根默认挂在其下。
 const DOCUMENTS: &str = "Documents";
-/// 应用数据目录名，存放 state.json、Items 与 Journal。
+/// 应用数据目录名，存放主库、迁移凭证、Items 与 Journal。
 const DATA: &str = "DeskCaddy";
 /// 外部备份目录名，独立于应用数据。
 const BACKUP: &str = "Backup";
@@ -25,6 +25,10 @@ const BACKUP: &str = "Backup";
 /// 隔离模式以同一根目录为边界，正式模式以应用数据目录为实例标识。
 #[derive(Debug, Clone)]
 pub struct Paths {
+    /// 同一实例共享最近一次提交的常驻状态，供界面在写入失败时恢复。
+    pub(crate) committed: std::sync::Arc<std::sync::Mutex<Option<crate::model::Base>>>,
+    pub(crate) writer: std::sync::Arc<std::sync::Mutex<()>>,
+    pub(crate) snapshot_warning: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     root: PathBuf,
     /// 只有显式传入的隔离根可以作为规范根的另一种写法。
     sandbox_input: Option<PathBuf>,
@@ -65,6 +69,9 @@ impl Paths {
         let backup = documents.join(DATA).join(BACKUP);
         let paths = Self {
             root: data.clone(),
+            snapshot_warning: Default::default(),
+            writer: Default::default(),
+            committed: Default::default(),
             sandbox_input: None,
             preview: false,
             desktop,
@@ -91,6 +98,9 @@ impl Paths {
             fs::canonicalize(root).with_context(|| format!("无法访问隔离根 {}", root.display()))?;
         let paths = Self {
             sandbox_input: Some(input),
+            snapshot_warning: Default::default(),
+            writer: Default::default(),
+            committed: Default::default(),
             preview: false,
             desktop: root.join(DESKTOP),
             public_desktop: root.join(PUBLIC_DESKTOP),
@@ -261,6 +271,26 @@ impl Paths {
             }
         }
         Ok(())
+    }
+}
+
+// 所有数据库路径均复用数据根及重解析点检查。
+impl Paths {
+    pub fn database(&self) -> Result<PathBuf> {
+        self.check()?;
+        self.checked_path(&self.data.join("deskcaddy.db"))
+    }
+
+    /// 迁移候选库与正式库同目录，后续可以在同一卷内发布。
+    pub fn temporary_database(&self) -> Result<PathBuf> {
+        self.check()?;
+        self.checked_path(&self.data.join("deskcaddy.tmp.db"))
+    }
+
+    /// 快照跟随用户选定的备份根，独立于主库。
+    pub fn database_snapshots(&self) -> Result<PathBuf> {
+        self.check()?;
+        self.checked_path(&self.backup.join("Database"))
     }
 }
 
