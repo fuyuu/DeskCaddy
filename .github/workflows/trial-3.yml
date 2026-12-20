@@ -14,8 +14,78 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup target add i686-pc-windows-msvc
-      # 串行运行原生窗口和 Shell 测试，记录异常退出前的具体用例。
-      - run: cargo test --locked --no-fail-fast -- --test-threads=1 --nocapture
+      # 每个用例运行在独立进程中，隔离窗口、消息钩子和 COM 生命周期。
+      - name: 逐项执行单元测试
+        shell: pwsh
+        run: |
+          $build = cargo test --locked --lib --no-run --message-format=json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe = @($build | ConvertFrom-Json | Where-Object { $_.executable -and $_.profile.test } | ForEach-Object { $_.executable })
+          if ($exe.Count -ne 1) { throw 'Expected one test binary' }
+          $binary = $exe[0]
+          $list = & $binary --list --format terse
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $cases = @($list | Where-Object { $_ -match ': test
+      - run: cargo build --release --locked
+      - run: cargo build --release --locked --target i686-pc-windows-msvc
+      - run: python tools/package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/*
+          if-no-files-found: error
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+      - name: 发布隔离试用版
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c *.sha256
+          gh release create v0.1.0-trial.3 *.zip *.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "DeskCaddy 0.1.0 trial.3" --notes "新增桌面时钟、性能监控、组件对齐、SQLite 存储与原位置还原。未签名，完整发布验收尚未完成。请解压后使用严格隔离.cmd 和样例测试。直接运行程序会访问真实数据并迁移旧配置。升级前请备份数据库和收纳文件，勿用过期 JSON 回退。"
+ } | ForEach-Object { $_ -replace ': test
+      - run: cargo build --release --locked
+      - run: cargo build --release --locked --target i686-pc-windows-msvc
+      - run: python tools/package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/*
+          if-no-files-found: error
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+      - name: 发布隔离试用版
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c *.sha256
+          gh release create v0.1.0-trial.3 *.zip *.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "DeskCaddy 0.1.0 trial.3" --notes "新增桌面时钟、性能监控、组件对齐、SQLite 存储与原位置还原。未签名，完整发布验收尚未完成。请解压后使用严格隔离.cmd 和样例测试。直接运行程序会访问真实数据并迁移旧配置。升级前请备份数据库和收纳文件，勿用过期 JSON 回退。"
+, '' })
+          if (!$cases.Count) { throw 'No unit tests' }
+          $failed = @()
+          foreach ($case in $cases) {
+            Write-Host "Running $case"
+            & $binary --exact $case --nocapture
+            if ($LASTEXITCODE) { $failed += $case }
+          }
+          if ($failed.Count) { throw "Failed tests $failed" }
+      - run: cargo test --locked --test acceptance --test session --test store --test transfer --no-fail-fast
+      - run: cargo test --locked --doc
       - run: cargo build --release --locked
       - run: cargo build --release --locked --target i686-pc-windows-msvc
       - run: python tools/package.py
