@@ -8,12 +8,12 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: windows-2022
+    runs-on: windows-2025
     # 为调试构建的嵌套窗口回调预留测试线程栈，发布程序仍使用默认配置。
     env:
       RUST_MIN_STACK: '16777216'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - run: rustup default 1.98.1
