@@ -114,10 +114,24 @@ fn p25_flow() -> Result<()> {
     assert!(records.iter().any(|r| r.box_id == b));
     // 同名冲突必须保留两份不同参数的完整文件，公共原件和独立备份也必须不变。
     let plan = restore::plan(&p, &loaded, None)?;
-    assert_eq!(plan.conflicts.len(), 1);
+    assert_eq!(plan.counts.existing, 1);
+    assert!(plan.conflicts.is_empty(), "跳过的副本不占用还原路径");
+    // 公共原件仍在时必须显式确认才允许另存副本，默认操作不移除它。
+    assert!(restore::one(&p, &mut loaded, &right.item_id).is_err());
     let result = restore::batch(&p, &mut loaded, &plan, |_| false);
+    assert_eq!(result.skipped, vec!["同名.lnk"]);
+    assert_eq!(loaded.boxes[1].items.len(), 1);
+    let copy = restore::one_with(
+        &p,
+        &mut loaded,
+        &right.item_id,
+        restore::Policy::Original,
+        true,
+    )?;
+    assert!(copy.renamed);
+    assert_eq!(copy.path, p.desktop.join("同名 (2).lnk"));
     assert!(result.failed.is_empty(), "{:?}", result.failed);
-    assert_eq!(result.saved.len(), 2);
+    assert_eq!(result.saved, vec![personal.clone()]);
     assert_eq!(fs::read(&personal)?, first);
     assert_eq!(fs::read(p.desktop.join("同名 (2).lnk"))?, second);
     assert_eq!(fs::read(public)?, second);
@@ -129,6 +143,30 @@ fn p25_flow() -> Result<()> {
             .all(|v| v.items.is_empty())
     );
     assert_eq!(backup::scan(&p, &p.backup)?, (records, vec![]));
+    Ok(())
+}
+
+#[test]
+fn db08_real_link_arguments_and_working_dir() -> Result<()> {
+    // 安全：当前隔离测试线程只创建和读取自有 Shell 链接，不启动程序。
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
+    let _sta = Apartment;
+    let root = tempfile::tempdir()?;
+    let p = Paths::sandbox(root.path())?;
+    let mut b = Base::default();
+    let owner = b.boxes[0].id.clone();
+    let exe = p.documents.join("示例.exe");
+    fs::copy(std::env::current_exe()?, &exe)?;
+    let bytes = sample(&exe, &p.documents, "--profile Chinese")?;
+    let path = p.documents.join("同名.lnk");
+    let report = transfer::import(&p, &mut b, &owner, &path, true, true, |_| Decision::Cancel)?;
+    fs::rename(&path, p.documents.join("原件留存.lnk"))?;
+    let mut loaded = store::load(&p)?.base;
+    let actual = restore::one(&p, &mut loaded, &report.item_id)?;
+    assert_eq!(actual, path);
+    // 对比完整 ShellLink 二进制，覆盖目标、参数、工作目录和显示方式。
+    assert_eq!(fs::read(actual)?, bytes);
+    assert!(store::load(&p)?.base.boxes[0].items.is_empty());
     Ok(())
 }
 

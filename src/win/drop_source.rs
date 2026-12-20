@@ -165,7 +165,7 @@ pub(super) fn start(box_id: &str, item: &str) -> Result<()> {
         .and_then(|b| b.items.iter().find(|i| i.id == item))
         .context("来源条目已变化")?;
     // 映射与普通文件只提供内部令牌，防止外部拖放误删源路径。
-    let drag = if original.target.is_some() {
+    let mut drag = if original.target.is_some() {
         None
     } else {
         Some(crate::transfer::prepare_drag(&paths, original)?)
@@ -173,6 +173,9 @@ pub(super) fn start(box_id: &str, item: &str) -> Result<()> {
     let token = *uuid::Uuid::new_v4().as_bytes();
     let data = package(token, drag.as_ref().map(|d| d.path.as_path()))?;
     let _active = ActiveDrag::begin(item, &data, token)?;
+    if let Some(file) = drag.as_mut() {
+        file.begin_drag(&paths)?;
+    }
     let source: IDropSource = Source.into();
     let mut returned = DROPEFFECT_NONE;
     // 安全：数据对象和拖动源在当前 STA 的同步拖动期间存活，输出参数可写。
@@ -185,6 +188,12 @@ pub(super) fn start(box_id: &str, item: &str) -> Result<()> {
         )
     };
     if ACTIVE.with_borrow(|slot| slot.as_ref().is_some_and(|d| d.done)) {
+        if let Some(op) = drag.as_ref().and_then(|d| d.operation.as_ref()) {
+            op.set(
+                crate::db::operations::Phase::Cancelled,
+                Some("内部排序，无外部移动"),
+            )?;
+        }
         return Ok(());
     }
     let Some(drag) = drag else { return Ok(()) };

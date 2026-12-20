@@ -100,6 +100,11 @@ impl<'a> Job<'a> {
         &self.operation_id
     }
 
+    /// 生成的 .lnk 只在临时目录存活，来源记录保留用户选择的原始对象。
+    pub(crate) fn original(&self) -> &Path {
+        &self.source
+    }
+
     /// 普通文件和文件夹只备份已生成的 .lnk，其他链接保留原始文件和启动参数。
     pub fn link_path(&self) -> &Path {
         self.generated

@@ -228,7 +228,70 @@ pub struct BoxState {
     pub items: Vec<Item>,
 }
 
+/// 网格尺寸使用 DIP，固定容量校验和窗口绘制共用同一套尺寸。
+pub(crate) const GRID_HEADER: i32 = 36;
+pub(crate) fn grid_cell(icon: u8, labels: bool) -> (i32, i32) {
+    let size = i32::from(icon);
+    if labels {
+        (size + 36, size + 38)
+    } else {
+        (size + 16, size + 16)
+    }
+}
+
 impl BoxState {
+    /// 固定矩形盒只接收完整格。自适应与圆形盒沿用原来的滚动布局。
+    pub(crate) fn fixed_capacity(&self, global: u8) -> Option<usize> {
+        if !self.fixed_grid || self.layout.circular {
+            return None;
+        }
+        let icon = self.icon_dip.unwrap_or(global);
+        let (w, h) = grid_cell(icon, self.filenames.unwrap_or(icon > 32));
+        let header = if self.hide_title { 0 } else { GRID_HEADER };
+        let cols = (self.layout.width.saturating_sub(16) / w).max(1);
+        let rows = (self.layout.height.saturating_sub(header + 6) / h).max(1);
+        Some(cols as usize * rows as usize)
+    }
+
+    /// 同盒交换不占新格；新增条目只能顺延到边界内的空格。无指定落点时优先填空。
+    pub(crate) fn drop_slot(
+        &self,
+        global: u8,
+        at: Option<usize>,
+        same: bool,
+    ) -> Result<Option<usize>> {
+        let Some(limit) = self.fixed_capacity(global) else {
+            return Ok(at);
+        };
+        let mut free = at.unwrap_or(0);
+        if free >= limit {
+            bail!("落点超出固定网格");
+        }
+        if same {
+            return Ok(at);
+        }
+        if self.items.len() >= limit {
+            bail!("固定网格已满，请增加行列或移出项目");
+        }
+        if self.alphabetical {
+            return Ok(at);
+        }
+        let mut next = 0;
+        for it in &self.items {
+            let occupied = it.slot.unwrap_or(next);
+            if occupied > free {
+                break;
+            }
+            if occupied == free {
+                free += 1;
+            }
+            next = occupied + 1;
+        }
+        if free >= limit {
+            bail!("该位置没有可顺延的空格，请选择空位");
+        }
+        Ok(at.or(Some(free)))
+    }
     /// 名称排序去掉旧空位，切回自由模式后可以重新拖放。
     pub(crate) fn sort_names(&mut self) {
         self.items.sort_by_cached_key(|it| it.name.to_lowercase());
@@ -636,6 +699,18 @@ impl Base {
             if self.boxes[index].kind != self.box_by_id(dest).unwrap().kind {
                 bail!("请转入同类型的收纳盒");
             }
+            let target = self.box_by_id(dest).unwrap();
+            if let Some(limit) = target.fixed_capacity(self.appearance.icon_dip) {
+                let end = target
+                    .items
+                    .iter()
+                    .fold(0, |next, it| it.slot.unwrap_or(next) + 1);
+                if !self.boxes[index].items.is_empty()
+                    && end + self.boxes[index].items.len() > limit
+                {
+                    bail!("目标盒的固定网格没有足够的连续空格");
+                }
+            }
             let mut source = self.boxes.remove(index);
             for item in &mut source.items {
                 item.slot = None;
@@ -712,6 +787,7 @@ impl Base {
         if next.boxes[src].kind != next.boxes[dst].kind {
             bail!("不同类型的盒子不能直接交换文件");
         }
+        next.boxes[dst].drop_slot(next.appearance.icon_dip, Some(slot), src == dst)?;
         let from = &mut next.boxes[src].items;
         let mut pos = 0;
         for it in from.iter_mut() {

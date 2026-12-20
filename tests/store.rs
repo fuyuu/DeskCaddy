@@ -36,9 +36,9 @@ fn p06_store_recovers_previous_and_orphans() -> Result<()> {
     b.boxes[0].name = "开发 工具".into();
     b.boxes[0].layout.x = -125;
     b.boxes[0].layout.collapsed = true;
-    store::save(&p, &b)?;
-    b.boxes[0].name = "下一版".into();
-    store::save(&p, &b)?;
+    // 手工构造旧格式，切换后保存入口不再生成旧 JSON。
+    let bytes = serde_json::to_vec(&serde_json::json!({"schema":2,"base":b}))?;
+    fs::write(p.data.join("state.json.bak"), &bytes)?;
     let state = p.data.join("state.json");
     fs::write(&state, "{")?;
     let orphan = p.data.join("Items").join(model::id());
@@ -52,6 +52,9 @@ fn p06_store_recovers_previous_and_orphans() -> Result<()> {
     assert_eq!(loaded.base.boxes[1].name, "待找回");
     assert_eq!(loaded.base.boxes[1].items.len(), 1);
     // 即使还有可读的备份，也不可覆盖新版本配置。
+    let (_future, p, _) = isolated()?;
+    let state = p.data.join("state.json");
+    fs::write(p.data.join("state.json.bak"), &bytes)?;
     fs::write(&state, br#"{"schema":999}"#)?;
     assert!(store::load(&p)?.read_only);
     assert!(store::save(&p, &b).is_err());
@@ -63,7 +66,7 @@ fn p06_store_recovers_previous_and_orphans() -> Result<()> {
 fn p06_store_invalid_replacement_and_duplicate() -> Result<()> {
     let (_tmp, p, mut b) = isolated()?;
     store::save(&p, &b)?;
-    let state = p.data.join("state.json");
+    let state = p.database()?;
     let old = fs::read(&state)?;
     let blocked = fs::OpenOptions::new()
         .read(true)
@@ -84,12 +87,18 @@ fn p06_store_invalid_replacement_and_duplicate() -> Result<()> {
 #[test]
 fn p06_store_session_boundary_and_damage() -> Result<()> {
     let (_tmp, p, mut b) = isolated()?;
-    let state = p.data.join("state.json");
     let item = b.add_item(&b.boxes[0].id.clone(), "记事本.lnk")?;
     store::save(&p, &b)?;
     // 落盘内容只有版本号与常驻数据，不含任何会话或临时视图字段。
-    let text = fs::read_to_string(&state)?;
-    assert!(text.contains("\"schema\""));
+    let raw = rusqlite::Connection::open(p.database()?)?;
+    assert_eq!(
+        raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
+        1
+    );
+    let text = raw.query_row("SELECT group_concat(key) FROM settings", [], |r| {
+        r.get::<_, String>(0)
+    })?;
+    drop(raw);
     assert!(!text.contains("gesture_hidden"));
     assert!(!text.contains("overlays"));
     assert_eq!(
@@ -107,9 +116,9 @@ fn p06_store_session_boundary_and_damage() -> Result<()> {
     assert!(!store::load(&p)?.base.boxes[0].items[0].missing);
 
     // 主文件与备份都损坏：保留现场，不覆盖任何文件。
-    store::save(&p, &b)?;
+    let (_broken, p, _) = isolated()?;
+    let state = p.data.join("state.json");
     let backup = p.data.join("state.json.bak");
-    assert!(backup.exists());
     fs::write(&state, "{")?;
     fs::write(&backup, "{")?;
     let damaged = store::load(&p)?;

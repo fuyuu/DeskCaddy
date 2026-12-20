@@ -26,7 +26,8 @@ pub(super) fn end() -> i32 {
 }
 fn belongs(id: i32) -> i32 {
     match id {
-        132 | 190..=205 => 190,
+        132 | 190..=205 | 208 | 233 => 190,
+        231 | 232 | 234..=236 => 230,
         186..=188 => 185,
         177..=179 => 170,
         180..=183 | 214..=216 => 172,
@@ -47,7 +48,8 @@ pub(super) fn init(h: HWND) {
             120, 121, 122, 130, 131, 132, 133, 134, 135, 136, 137, 111, 112, 113, 114, 115, 116,
             117, 16, 19, 22, 23, 151, 152, 160, 161, 162, 163, 164, 165, 175, 177, 178, 179, 180,
             181, 182, 183, 214, 215, 216, 184, 110, 174, 176, 186, 187, 188, 189, 190, 191, 192,
-            193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 210, 211, 212, 213,
+            193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 210,
+            211, 212, 213, 231, 232, 233, 234, 235, 236,
         ] {
             if let Ok(child) = GetDlgItem(Some(h), id) {
                 let mut r = RECT::default();
@@ -81,16 +83,42 @@ pub(super) fn go(h: HWND, pos: i32) {
                     continue;
                 };
                 // 非当前页控件同时退出键盘导航和命中测试。
-                let active = belongs(id) == TAB.get()
+                // 隐藏的插件退出键盘导航，按钮始终跟随可见卡片。
+                let start = match id {
+                    231 | 232 => widgets::row((id - 231) as usize).map(|y| y + 21),
+                    236 => (widgets::MINE.get() && widgets::count() == 0).then_some(start),
+                    _ => Some(start),
+                };
+                let active = start.is_some()
+                    && belongs(id) == TAB.get()
                     && id != 131
                     && (!matches!(id, 177 | 179) || !ARCHIVE.with_borrow(Vec::is_empty))
                     && (!(202..=205).contains(&id)
                         || detail::CURRENT
                             .with_borrow(|d| d.as_ref().is_some_and(|d| d.state.fixed_grid)));
                 if (GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0) != active {
-                    let _ = ShowWindow(child, if active { SW_SHOWNA } else { SW_HIDE });
+                    // 不逐个擦除旧控件，等整页位置与裁剪更新后统一失效。
+                    let visibility = if active {
+                        SWP_SHOWWINDOW
+                    } else {
+                        SWP_HIDEWINDOW
+                    };
+                    let _ = SetWindowPos(
+                        child,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        visibility
+                            | SWP_NOSIZE
+                            | SWP_NOMOVE
+                            | SWP_NOZORDER
+                            | SWP_NOACTIVATE
+                            | SWP_NOREDRAW,
+                    );
                 }
-                if id >= 199 && id <= 201 {
+                if matches!(id, 199..=201 | 206 | 207) {
                     continue;
                 }
                 if !active {
@@ -107,7 +135,7 @@ pub(super) fn go(h: HWND, pos: i32) {
                 if !ScreenToClient(h, &mut p).as_bool() {
                     continue;
                 }
-                let y = paint::area(h, 0, 0, 0, start - pos).bottom;
+                let y = paint::area(h, 0, 0, 0, start.unwrap_or_default() - pos).bottom;
                 // 完全离开视区时移到客户区外，系统打印窗口时也不会盖住标题栏。
                 let y = if y + r.bottom - r.top <= top {
                     r.top - r.bottom - 1

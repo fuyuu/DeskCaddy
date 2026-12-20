@@ -6,6 +6,7 @@ const RADII: [u8; 4] = [0, 8, 18, 32];
 thread_local! {static KEY_FOCUS:Cell<bool>=const{Cell::new(false)};}
 mod page;
 mod paint;
+pub(super) mod widgets;
 pub(super) const DETAIL_VIEW: &str = ":panel-files";
 pub(super) fn redraw_files() {
     if TAB.get() == 190
@@ -449,6 +450,10 @@ fn scroll(h: HWND, child: HWND, code: u32) {
 
 /// 所有修改复用盒窗及托盘已有的保存流程，目标消失时忽略过期操作。
 fn action(h: HWND, cmd: usize) {
+    // 嵌套消息期间允许关闭面板，不接受会覆盖当前还原结果的第二次操作。
+    if super::restore_busy() && !matches!(cmd, 2 | 140 | 141) {
+        return;
+    }
     match cmd {
         2 | 141 => close(),
         // 安全：当前消息线程只最小化本面板，托盘和收纳盒继续运行。
@@ -502,7 +507,24 @@ fn action(h: HWND, cmd: usize) {
                 message(h, &e.to_string());
             }
         }
-        170..=173 => navigate(h, cmd as i32),
+        170..=173 | 230 => navigate(h, cmd as i32),
+        // 空状态按钮直接返回大厅，不改变已启用的组件。
+        234..=236 => {
+            widgets::MINE.set(cmd == 235);
+            page::go(h, 0);
+        }
+        231 | 232 => {
+            if let Err(e) = widgets::toggle(cmd - 231) {
+                message(h, &format!("插件设置失败。{e:#}"));
+            }
+            widgets::labels(h);
+            page::go(h, 0);
+        }
+        233 => {
+            if let Some(id) = selected(h) {
+                super::run_box_action(Some(&id), false, None);
+            }
+        }
         110 | 160..=165 | 174..=177 => {
             if (160..=162).contains(&cmd)
                 && SLOTS.get()[cmd - 160].is_some()
@@ -571,6 +593,17 @@ fn action(h: HWND, cmd: usize) {
         115 => handle_command(Command::ShowAll),
         116 => handle_command(Command::ToggleResident),
         117 => handle_command(Command::Recover),
+        206 => {
+            if let Err(e) = super::manual_snapshot() {
+                super::notify_user(&format!("快照未生成。{e:#}"));
+            }
+        }
+        207 => handle_command(Command::RestoreAll),
+        208 => {
+            if let Err(e) = detail::file(h, true) {
+                message(h, &format!("{e:#}"));
+            }
+        }
         118 => {
             navigate(h, 171);
             page::go(h, 99);
@@ -848,9 +881,18 @@ fn message(h: HWND, text: &str) {
     paint::invalidate(h);
 }
 fn navigate(h: HWND, tab: i32) {
+    // 切页只更新当前页数据。侧栏、滑杆和背景材质沿用上一次业务刷新结果。
     TAB.set(tab);
+    if tab == 230 {
+        widgets::MINE.set(false);
+        widgets::labels(h);
+    }
+    detail::sync(h);
+    if tab == 185 {
+        search(h);
+    }
+    // 先准备好详情和搜索数据，再统一布局并重绘，避免显示旧盒的内容。
     page::go(h, 0);
-    refresh();
 }
 /// 布局、归档与新建都先写入配置副本，保存失败不发布改动。
 fn change(h: HWND, cmd: usize) -> Result<()> {
@@ -883,15 +925,13 @@ fn change(h: HWND, cmd: usize) -> Result<()> {
                     title = format!("{name} {n}");
                 }
                 let id = next.create_box(&title)?;
-                let shift = ((next.boxes.len() - 1) % 8) as i32 * 38;
                 let size = next.appearance.icon_dip;
                 let b = next.box_mut(&id).unwrap();
                 b.kind = kind;
                 // 新盒初始布局统一为两行八列，不重置已有盒子。
                 b.fixed_grid = true;
                 detail::resize_grid(b, size, 8, 2);
-                b.layout.x += shift;
-                b.layout.y += shift;
+                super::place_new_box(&mut next, &id)?;
                 created = Some(id);
                 text = format!("已新建 {title}");
             }
@@ -1076,6 +1116,34 @@ pub(super) fn quick(enter: bool) {
 
 #[cfg(test)]
 mod panel_layout_tests {
+    #[test]
+    fn fix_panel_tab_switch() -> anyhow::Result<()> {
+        use crate::{session::Paths, win::host::Host};
+        let root = tempfile::tempdir()?;
+        let paths = Paths::sandbox(root.path())?;
+        let host = Host::launch(&paths)?;
+        host.show_panel()?;
+        let h = super::window().unwrap();
+        let before = super::paint::BACKDROP_CALLS.get();
+        for tab in [170, 172, 173, 190, 171] {
+            super::navigate(h, tab);
+            assert_eq!(super::TAB.get(), tab);
+            // 安全：仅检查隔离测试宿主拥有的面板子控件。
+            unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::*;
+                assert_eq!(
+                    IsWindowVisible(GetDlgItem(Some(h), 190)?).as_bool(),
+                    tab == 190
+                );
+            }
+        }
+        assert_eq!(
+            super::paint::BACKDROP_CALLS.get(),
+            before,
+            "切页不应重新设置 DWM 背景"
+        );
+        Ok(())
+    }
     const RC: &str = include_str!("../../../assets/DeskCaddy.rc");
 
     #[test]
