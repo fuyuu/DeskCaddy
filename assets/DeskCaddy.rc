@@ -13,6 +13,7 @@ BEGIN
     CONTROL "", 103, "ListBox", 0x00210151, 7, 49, 98, 136
     CONTROL "显示全部", 115, "Button", 0x0001000B, 135, 420, 70, 16
     CONTROL "找回备份", 117, "Button", 0x0001000B, 212, 420, 68, 16
+    CONTROL "导入 WitchDrawer", 209, "Button", 0x0001000B, 286, 420, 84, 16
     CONTROL "数据库快照", 206, "Button", 0x0001000B, 310, 44, 76, 16
     CONTROL "全部还原", 207, "Button", 0x0001000B, 391, 44, 72, 16
     CONTROL "还原所选", 208, "Button", 0x0001000B, 352, 106, 73, 15

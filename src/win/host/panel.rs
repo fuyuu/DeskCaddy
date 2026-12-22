@@ -625,6 +625,11 @@ fn action(h: HWND, cmd: usize) {
             }
         }
         207 => handle_command(Command::RestoreAll),
+        209 => {
+            if let Err(e) = import_witchdrawer() {
+                super::notify_user(&format!("WitchDrawer 导入停止，已提交的项目会保留。{e:#}"));
+            }
+        }
         208 => {
             if let Err(e) = detail::file(h, true) {
                 message(h, &format!("{e:#}"));
@@ -899,6 +904,53 @@ impl About {
         text.starts_with("https://").then(|| text.clone())
     }
 }
+/// 与还原操作互斥。弹窗期间释放应用借用，部分成功也同步已提交的盒子。
+fn import_witchdrawer() -> Result<()> {
+    use anyhow::Context;
+    let _guard = super::actions::Guard::enter()?;
+    let (paths, mut base) = APP.with_borrow(|slot| {
+        let app = slot.as_ref().filter(|a| !a.read_only && !a.paths.is_preview())?;
+        Some((app.paths.clone(), app.base.clone()))
+    }).context("只读或预览模式无法导入")?;
+    let plan = crate::witchdrawer::scan(&paths, &base)?;
+    if !crate::ui::boxes::confirm_action(&plan.preview()) {
+        return Ok(());
+    }
+    let old = base.boxes.len();
+    let result = plan.apply(&paths, &mut base, super::place_new_box, crate::ui::appearance::backup_decision);
+    let new_ids: Vec<_> = base.boxes[old..].iter().map(|b| b.id.clone()).collect();
+    let changed = APP.with_borrow_mut(|slot| -> Result<Vec<String>> {
+        let app = slot.as_mut().context("应用已退出")?;
+        let mut changed = Vec::new();
+        for state in base.boxes {
+            if let Some(current) = app.base.box_mut(&state.id) {
+                if current.items != state.items {
+                    current.items = state.items;
+                    changed.push(state.id);
+                }
+            } else {
+                app.base.boxes.push(state);
+            }
+        }
+        Ok(changed)
+    })?;
+    let mut warnings = Vec::new();
+    for id in new_ids {
+        if let Err(e) = super::open_box_window(&id) {
+            warnings.push(format!("盒子已保存，打开窗口失败：{e:#}"));
+        }
+    }
+    for id in changed {
+        super::queue_paint(&id);
+    }
+    super::refresh_styles();
+    super::update_layers(false);
+    refresh();
+    let (summary, mut rows) = result?;
+    rows.extend(warnings);
+    crate::ui::recovery::report("WitchDrawer 导入结果", summary, rows)
+}
+
 fn message(h: HWND, text: &str) {
     // 安全：同步设置当前面板的页头状态，系统复制文本。
     unsafe {
@@ -1239,6 +1291,34 @@ mod panel_layout_tests {
             before,
             "切页不应重新设置 DWM 背景"
         );
+        Ok(())
+    }
+    // 在原生面板上检查设置页滚动后的按钮和相邻点击区域。
+    #[test]
+    fn witchdrawer_panel_button() -> anyhow::Result<()> {
+        use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
+        let root = tempfile::tempdir()?;
+        let paths = crate::session::Paths::sandbox(root.path())?;
+        let host = crate::win::host::Host::launch(&paths)?;
+        host.show_panel()?;
+        let h = super::window().unwrap();
+        super::navigate(h, 171);
+        super::page::go(h, 300);
+        // 安全：只查询当前隔离窗口拥有的控件。
+        unsafe {
+            let bounds = |id| -> anyhow::Result<RECT> {
+                let child = GetDlgItem(Some(h), id)?;
+                assert!(IsWindowVisible(child).as_bool());
+                let mut rect = RECT::default();
+                GetWindowRect(child, &mut rect)?;
+                Ok(rect)
+            };
+            let r = bounds(209)?;
+            assert!(bounds(117)?.right < r.left && r.right < bounds(175)?.left);
+            assert!(r.bottom > r.top && r.right > r.left);
+            super::navigate(h, 172);
+            assert!(!IsWindowVisible(GetDlgItem(Some(h), 209)?).as_bool());
+        }
         Ok(())
     }
     const RC: &str = include_str!("../../../assets/DeskCaddy.rc");

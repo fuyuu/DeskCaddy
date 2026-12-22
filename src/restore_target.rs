@@ -42,6 +42,7 @@ pub struct Outcome {
 }
 
 pub(crate) struct Source {
+    witchdrawer: bool,
     pub path: Option<PathBuf>,
     pub action: Option<i32>,
     pub identity: Option<Identity>,
@@ -53,11 +54,19 @@ impl Source {
             "SELECT source_path,import_action,volume_id,file_id,file_hash,original_name FROM items WHERE id=?",
             [&it.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
         let path = path.map(PathBuf::from);
+        // 迁移副本可使用不同的显示名，只有已提交来源关联的复制项允许此差异。
+        let witchdrawer = action == Some(2) && conn.prepare(
+            "SELECT 1 FROM settings WHERE key GLOB 'witchdrawer/item/*' AND json_extract(value,'$[0]')=?"
+        )?.exists([&it.id])?;
         if action != Some(3)
             && let Some(src) = &path
         {
             ensure!(
-                src.file_name() == Some(name.as_ref()) && name == it.name,
+                src.file_name() == Some(name.as_ref())
+                    && (name == it.name
+                        || (witchdrawer
+                            && backup::valid_link_name(&name)
+                            && backup::valid_link_name(&it.name))),
                 "来源文件名与记录不符"
             );
         }
@@ -66,6 +75,7 @@ impl Source {
             id,
         });
         Ok(Self {
+            witchdrawer,
             path,
             action,
             identity,
@@ -203,6 +213,9 @@ fn choose(
     );
     let reason = if policy == Policy::Desktop {
         "本次统一还原到个人桌面".into()
+    } else if source.witchdrawer {
+        // 源应用可能已删除或重新整理该项，永不向其目录补写文件。
+        "WitchDrawer 副本仅还原到个人桌面".into()
     } else if source.action == Some(3) {
         "自动生成的快捷方式".into()
     } else if let Some(path) = &source.path {
@@ -290,6 +303,7 @@ pub(crate) fn backup_choice(p: &Paths, rec: &backup::Record) -> Result<Outcome> 
     let known =
         rec.source.file_name() == Some(rec.name.as_ref()) && backup::valid_link_name(&rec.name);
     let source = Source {
+        witchdrawer: false,
         path: known.then(|| rec.source.clone()),
         action: None,
         identity: None,
@@ -304,7 +318,9 @@ pub(crate) fn allowed_recovery(p: &Paths, base: &Base, it: &Item, dst: &Path) ->
     let reader = Database::reader(p)?;
     let source = Source::read(&reader, it)?;
     let eligible = dir == p.desktop
-        || (source.action != Some(3) && source.path.as_deref().and_then(Path::parent) == Some(dir));
+        || (!source.witchdrawer
+            && source.action != Some(3)
+            && source.path.as_deref().and_then(Path::parent) == Some(dir));
     if !eligible {
         return Ok(false);
     }

@@ -2063,7 +2063,7 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
             | 176..=178
             | 180..=185
             | 188
-            | 206..=208
+            | 206..=209
             | 214..=216
             | 230..=236
             | 238
@@ -2091,7 +2091,7 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
                     (183, true) => "未配置网站",
                     _ => caption.as_str(),
                 };
-                let solid = (matches!(id, 174 | 176 | 177 | 181 | 182 | 188 | 207 | 216 | 236)
+                let solid = (matches!(id, 174 | 176 | 177 | 181 | 182 | 188 | 207 | 209 | 216 | 236)
                     || (matches!(id, 231 | 232 | 238 | 239 | 260 | 265 | 270 | 275 | 280 | 285 | 290 | 295)
                         && !super::widgets::enabled(super::widgets::index(id as i32))))
                     && !disabled;

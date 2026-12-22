@@ -1,8 +1,8 @@
-name: Windows trial.3
+name: Windows trial.4
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/trial-3.yml']
+    paths: ['.github/workflows/trial-4.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -63,4 +63,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum -c *.sha256
-          gh release create v0.1.0-trial.3 *.zip *.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "DeskCaddy 0.1.0 trial.3" --notes "新增桌面时钟、性能监控、组件对齐、SQLite 存储与原位置还原。未签名，完整发布验收尚未完成。请解压后使用严格隔离.cmd 和样例测试。直接运行程序会访问真实数据并迁移旧配置。升级前请备份数据库和收纳文件，勿用过期 JSON 回退。"
+          gh release create v0.1.0-trial.4 *.zip *.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "DeskCaddy 0.1.0 trial.4" --notes "新增 WitchDrawer 快捷方式分组导入、重复导入检查和还原保护。未签名，完整发布验收尚未完成。请解压后使用严格隔离.cmd 和样例测试。直接运行程序会访问真实数据并迁移旧配置。升级前请备份数据库和收纳文件，勿用过期 JSON 回退。"

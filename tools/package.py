@@ -16,7 +16,7 @@ def package(arch):
     exe = (Path(folder) / "release/deskcaddy.exe").read_bytes()
     assert struct.unpack_from("<H", exe, struct.unpack_from("<I", exe, 60)[0] + 4)[0] == machine
     assert b"SQLite format 3" in exe
-    name = f"DeskCaddy-0.1.0-windows-{arch}-trial.3"
+    name = f"DeskCaddy-0.1.0-windows-{arch}-trial.4"
     files = {"DeskCaddy.exe": exe, "about.json": Path("assets/about.json").read_bytes(),
              "Create-PanelShortcut.ps1": Path("tools/Create-PanelShortcut.ps1").read_bytes()}
     # 用固定样例代替本机测试目录，避免携带用户状态。

@@ -373,6 +373,7 @@ pub(crate) fn import_batch_at(
                 box_id,
                 input,
                 Permissions {
+                    origin: None,
                     allow_move,
                     allow_copy,
                     slot,
@@ -404,6 +405,7 @@ pub fn import(
         box_id,
         input,
         Permissions {
+            origin: None,
             slot: None,
             allow_move,
             allow_copy,
@@ -413,8 +415,41 @@ pub fn import(
     )
 }
 
+/// 迁移入口不接受移动授权，也不允许映射或生成程序链接。
+pub(crate) fn copy_witchdrawer(
+    paths: &Paths,
+    base: &mut Base,
+    owner: &str,
+    entry: &crate::witchdrawer::Entry,
+    slot: Option<usize>,
+    decide: impl FnMut(&Failure<'_>) -> Decision,
+) -> Result<Report> {
+    ensure!(
+        base.box_by_id(owner)
+            .is_some_and(|b| b.kind == crate::model::Kind::Legacy)
+            && links::is_shortcut(&entry.path)
+            && backup::valid_link_name(&entry.name),
+        "迁移仅支持快捷方式盒"
+    );
+    execute(
+        paths,
+        base,
+        owner,
+        &entry.path,
+        Permissions {
+            origin: Some(entry),
+            slot,
+            allow_move: false,
+            allow_copy: true,
+        },
+        decide,
+        |_| Ok(()),
+    )
+}
+
 /// 同一次拖放的来源授权。复制和移动必须分别检查。
-struct Permissions {
+struct Permissions<'a> {
+    origin: Option<&'a crate::witchdrawer::Entry>,
     slot: Option<usize>,
     allow_move: bool,
     allow_copy: bool,
@@ -462,6 +497,8 @@ fn execute(
         .and_then(|n| n.to_str())
         .context("链接名称无效")?;
     ensure!(backup::valid_link_name(name), "仅能移入快捷方式");
+    // 迁移仅替换副本文件名，备份与原始路径保持一致。
+    let name = permissions.origin.map_or(name, |entry| &entry.name);
     let file = lock_link(paths, source)?;
     ensure!(
         links::inspect_handle(&file, source, false)?.1 == job.identity,
@@ -550,6 +587,10 @@ fn execute(
     };
     store::save_with_records(paths, base, &next, |tx| {
         evidence.record(tx)?;
+        // 与索引原子提交，重复导入时按稳定来源 ID 判断。
+        if let Some(entry) = permissions.origin {
+            entry.record(tx, &item.id)?;
+        }
         op.mark(tx, Step::Indexed, None)
     })?;
     crash("indexed");
@@ -694,7 +735,8 @@ fn recover_one(
 mod tests {
     use super::*;
 
-    const BOTH: Permissions = Permissions {
+    const BOTH: Permissions<'static> = Permissions {
+        origin: None,
         slot: None,
         allow_move: true,
         allow_copy: true,
