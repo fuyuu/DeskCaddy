@@ -5437,6 +5437,10 @@ mod tests {
         }
         let root = tempdir()?;
         let paths = Paths::sandbox(root.path())?;
+        // 将样例盒靠左放置，给小屏测试机留出恢复放大日历的连续空间。
+        let mut base = Base::default();
+        base.boxes[0].layout.x = 0;
+        store::save(&paths, &base)?;
         let host = Host::launch(&paths)?;
         host.show_panel()?;
         let panel = panel::window().unwrap();
