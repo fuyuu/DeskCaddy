@@ -18,7 +18,7 @@ jobs:
           persist-credentials: false
       - run: rustup default 1.98.1
       - run: rustup target add i686-pc-windows-msvc
-      # 日历重启样例为小屏预留恢复空间，仍执行完整测试集。
+      # 日历重启用例在隔离库中归档空样例盒，为大日历保留空间。
       # 每个用例运行在独立进程中，隔离窗口、消息钩子和 COM 生命周期。
       - name: 逐项执行单元测试
         shell: pwsh

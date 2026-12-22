@@ -5437,9 +5437,9 @@ mod tests {
         }
         let root = tempdir()?;
         let paths = Paths::sandbox(root.path())?;
-        // 将样例盒靠左放置，给小屏测试机留出恢复放大日历的连续空间。
+        // 测试日历场景与重启时归档空样例盒，避免与 400×430 的大日历争用小屏空间。
         let mut base = Base::default();
-        base.boxes[0].layout.x = 0;
+        base.boxes[0].archived = true;
         store::save(&paths, &base)?;
         let host = Host::launch(&paths)?;
         host.show_panel()?;
